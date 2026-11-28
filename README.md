@@ -101,6 +101,17 @@ Copy-Item .env.example .env
 
 > **V1 Import & Financial Rules:** Supported currencies are `INR` and `USD` only; CSV files (UTF-8 / UTF-8-BOM) up to a maximum upload size of 10 MB are read and SHA-256 hashed incrementally in 64 KB chunks, with those chunks retained in memory for subsequent CSV processing (bounded in-memory processing, not fully streaming CSV parsing). Monetary amounts are validated with Python `Decimal` (up to 2 decimal places, rejecting `NaN`/`Infinity`). Duplicate `PROCESSING` or `COMPLETED` uploads for the same `(source_type, file_hash)` return `HTTP 409 Conflict`, while `FAILED` imports remain retryable.
 
+### Payment Transaction Management (`ADMIN` & `FINANCE`)
+- `GET /api/payments/business-transactions/` — Paginated Business Transactions list (supports `?order_id=`, `?business_transaction_id=`, `?currency=`, `?payment_status=`, `?import_batch=`, `?date_from=`, `?date_to=`).
+- `POST /api/payments/business-transactions/` — Create an immutable Business Transaction (`HTTP 409 Conflict` on duplicate `order_id` or `business_transaction_id`).
+- `GET /api/payments/business-transactions/<id>/` — Retrieve a single Business Transaction.
+- `GET /api/payments/gateway-transactions/` — Paginated Gateway Transactions list (supports `?order_id=`, `?gateway_transaction_id=`, `?currency=`, `?payment_status=`, `?import_batch=`, `?date_from=`, `?date_to=`).
+- `POST /api/payments/gateway-transactions/` — Create an immutable Gateway Transaction (`HTTP 409 Conflict` on duplicate `order_id` or `gateway_transaction_id`).
+- `GET /api/payments/gateway-transactions/<id>/` — Retrieve a single Gateway Transaction.
+- `GET /api/payments/orders/?order_id=<id>` — Case-sensitive side-by-side lookup of Business and Gateway transactions for an order.
+
+> **V1 Payment Transaction Rules:** One Business Transaction and one Gateway Transaction per case-sensitive `order_id`; transaction IDs may differ; strictly immutable (`POST` & `GET` only); monetary JSON tokens parse directly to `Decimal` (`> 0.00`, max 2 meaningful decimal places; `10.500` normalizes to `10.50` while `10.555` is rejected without rounding). Note: raw SQL bypassing the Django ORM/services is not protected against PostgreSQL `NUMERIC(12,2)` rounding.
+
 ## Running Tests & Coverage
 
 ```powershell

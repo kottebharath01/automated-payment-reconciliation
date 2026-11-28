@@ -1,0 +1,147 @@
+"""API views for Business Transactions, Gateway Transactions, and Order Lookup."""
+
+from django.shortcuts import get_object_or_404
+from rest_framework import status
+from rest_framework.pagination import PageNumberPagination
+from rest_framework.request import Request
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from apps.payments.models import BusinessTransaction, GatewayTransaction
+from apps.payments.parsers import DecimalSafeJSONParser
+from apps.payments.serializers import (
+    BusinessTransactionSerializer,
+    CreateBusinessTransactionSerializer,
+    CreateGatewayTransactionSerializer,
+    GatewayTransactionSerializer,
+    OrderTransactionPairSerializer,
+)
+from apps.payments.services import (
+    create_business_transaction,
+    create_gateway_transaction,
+    get_business_transactions_queryset,
+    get_gateway_transactions_queryset,
+    get_transactions_by_order_id,
+)
+from apps.users.permissions import IsAdminOrFinanceRole
+
+
+class BusinessTransactionListCreateView(APIView):
+    """List paginated Business Transactions or create a new one (ADMIN & FINANCE)."""
+
+    permission_classes = [IsAdminOrFinanceRole]
+    parser_classes = [DecimalSafeJSONParser]
+
+    def get(self, request: Request) -> Response:
+        queryset = get_business_transactions_queryset(
+            order_id=request.query_params.get("order_id"),
+            business_transaction_id=request.query_params.get("business_transaction_id"),
+            currency=request.query_params.get("currency"),
+            payment_status=request.query_params.get("payment_status"),
+            import_batch_id=request.query_params.get("import_batch"),
+            date_from=request.query_params.get("date_from"),
+            date_to=request.query_params.get("date_to"),
+        )
+        paginator = PageNumberPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        serializer = BusinessTransactionSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+    def post(self, request: Request) -> Response:
+        serializer = CreateBusinessTransactionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        txn = create_business_transaction(
+            user=request.user,
+            business_transaction_id=data["business_transaction_id"],
+            order_id=data["order_id"],
+            amount=data["amount"],
+            currency=data["currency"],
+            payment_status=data["payment_status"],
+            transaction_date=data["transaction_date"],
+            import_batch=data["import_batch_id"],
+        )
+        return Response(
+            BusinessTransactionSerializer(txn).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class BusinessTransactionDetailView(APIView):
+    """Retrieve a single Business Transaction by ID (immutable; ADMIN & FINANCE)."""
+
+    permission_classes = [IsAdminOrFinanceRole]
+
+    def get(self, request: Request, pk: int) -> Response:
+        txn = get_object_or_404(
+            BusinessTransaction.objects.select_related("import_batch", "created_by"),
+            pk=pk,
+        )
+        return Response(BusinessTransactionSerializer(txn).data, status=status.HTTP_200_OK)
+
+
+class GatewayTransactionListCreateView(APIView):
+    """List paginated Gateway Transactions or create a new one (ADMIN & FINANCE)."""
+
+    permission_classes = [IsAdminOrFinanceRole]
+    parser_classes = [DecimalSafeJSONParser]
+
+    def get(self, request: Request) -> Response:
+        queryset = get_gateway_transactions_queryset(
+            order_id=request.query_params.get("order_id"),
+            gateway_transaction_id=request.query_params.get("gateway_transaction_id"),
+            currency=request.query_params.get("currency"),
+            payment_status=request.query_params.get("payment_status"),
+            import_batch_id=request.query_params.get("import_batch"),
+            date_from=request.query_params.get("date_from"),
+            date_to=request.query_params.get("date_to"),
+        )
+        paginator = PageNumberPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        serializer = GatewayTransactionSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+    def post(self, request: Request) -> Response:
+        serializer = CreateGatewayTransactionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        txn = create_gateway_transaction(
+            user=request.user,
+            gateway_transaction_id=data["gateway_transaction_id"],
+            order_id=data["order_id"],
+            amount=data["amount"],
+            currency=data["currency"],
+            payment_status=data["payment_status"],
+            transaction_date=data["transaction_date"],
+            import_batch=data["import_batch_id"],
+        )
+        return Response(
+            GatewayTransactionSerializer(txn).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class GatewayTransactionDetailView(APIView):
+    """Retrieve a single Gateway Transaction by ID (immutable; ADMIN & FINANCE)."""
+
+    permission_classes = [IsAdminOrFinanceRole]
+
+    def get(self, request: Request, pk: int) -> Response:
+        txn = get_object_or_404(
+            GatewayTransaction.objects.select_related("import_batch", "created_by"),
+            pk=pk,
+        )
+        return Response(GatewayTransactionSerializer(txn).data, status=status.HTTP_200_OK)
+
+
+class OrderTransactionLookupView(APIView):
+    """Look up Business and Gateway transactions matched by `?order_id=` (ADMIN & FINANCE)."""
+
+    permission_classes = [IsAdminOrFinanceRole]
+
+    def get(self, request: Request) -> Response:
+        pair = get_transactions_by_order_id(order_id=request.query_params.get("order_id"))
+        return Response(
+            OrderTransactionPairSerializer(pair).data,
+            status=status.HTTP_200_OK,
+        )

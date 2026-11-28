@@ -1,0 +1,1313 @@
+"""Automated tests for Phase 4 Business & Gateway Payment Transaction Management."""
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from decimal import Decimal
+from unittest.mock import patch
+
+from django.contrib.admin.sites import AdminSite
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, transaction
+from django.db.models.deletion import ProtectedError
+from django.test import RequestFactory, TestCase
+from django.urls import reverse
+from rest_framework import status
+from rest_framework.authtoken.models import Token
+from rest_framework.exceptions import ValidationError as DRFValidationError
+from rest_framework.test import APITestCase
+
+from apps.imports.models import ImportBatch
+from apps.payments.admin import BusinessTransactionAdmin, GatewayTransactionAdmin
+from apps.payments.models import BusinessTransaction, GatewayTransaction
+from apps.payments.services import (
+    BUSINESS_UNIQUE_CONSTRAINTS,
+    DuplicateTransactionError,
+    _is_expected_unique_violation,
+    create_business_transaction,
+    create_gateway_transaction,
+)
+from apps.users.models import AuditLog, User
+
+
+class PaymentModelAndOrmValidationTests(TestCase):
+    """Verify MonetaryDecimalField, full_clean(), ORM prep, QuerySet.update(), and DB constraints."""
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(
+            username="pay_model_user",
+            email="pay_model@example.com",
+            password="StrongPassword#2026",
+        )
+        self.aware_dt = datetime(2026, 11, 28, 10, 30, 0, tzinfo=timezone.utc)
+        self.bus_batch_ok = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="bus_ok.csv",
+            file_hash=hashlib.sha256(b"bus-ok").hexdigest(),
+            total_records=3,
+            successful_records=2,
+            failed_records=1,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        self.gw_batch_ok = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="gw_ok.csv",
+            file_hash=hashlib.sha256(b"gw-ok").hexdigest(),
+            total_records=2,
+            successful_records=2,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+
+    def _make_business_txn(self, **overrides) -> BusinessTransaction:
+        defaults = {
+            "business_transaction_id": "BUS-MODEL-1",
+            "order_id": "ORD-MODEL-1",
+            "amount": Decimal("10.50"),
+            "currency": BusinessTransaction.Currency.INR,
+            "payment_status": BusinessTransaction.PaymentStatus.SUCCESS,
+            "transaction_date": self.aware_dt,
+            "created_by": self.user,
+        }
+        defaults.update(overrides)
+        return BusinessTransaction(**defaults)
+
+    def _make_gateway_txn(self, **overrides) -> GatewayTransaction:
+        defaults = {
+            "gateway_transaction_id": "GW-MODEL-1",
+            "order_id": "ORD-MODEL-1",
+            "amount": Decimal("10.50"),
+            "currency": GatewayTransaction.Currency.INR,
+            "payment_status": GatewayTransaction.PaymentStatus.SUCCESS,
+            "transaction_date": self.aware_dt,
+            "created_by": self.user,
+        }
+        defaults.update(overrides)
+        return GatewayTransaction(**defaults)
+
+    def test_full_clean_accepts_trailing_zero_10_500_and_normalizes(self) -> None:
+        """full_clean() accepts 10, 10.5, 10.50, and 10.500 and normalizes to 2 decimals."""
+        for idx, raw_amt in enumerate(
+            (Decimal("10"), Decimal("10.5"), Decimal("10.50"), Decimal("10.500"), "10.500"),
+            start=1,
+        ):
+            expected = Decimal("10.00") if idx == 1 else Decimal("10.50")
+            bus = self._make_business_txn(
+                business_transaction_id=f"BUS-NORM-{idx}",
+                order_id=f"ORD-NORM-{idx}",
+                amount=raw_amt,
+            )
+            bus.full_clean()
+            bus.save()
+            self.assertEqual(bus.amount, expected)
+            bus.refresh_from_db()
+            self.assertEqual(bus.amount, expected)
+
+            gw = self._make_gateway_txn(
+                gateway_transaction_id=f"GW-NORM-{idx}",
+                order_id=f"ORD-NORM-{idx}",
+                amount=raw_amt,
+            )
+            gw.full_clean()
+            gw.save()
+            self.assertEqual(gw.amount, expected)
+
+    def test_full_clean_rejects_10_555_and_invalid_amounts_and_types(self) -> None:
+        """full_clean() rejects >2 meaningful decimals, <=0, float, bool, NaN, Infinity, overflow."""
+        for bad_amount in (
+            Decimal("10.555"),
+            "10.555",
+            Decimal("0"),
+            Decimal("0.00"),
+            Decimal("-0.01"),
+            Decimal("10000000000.00"),
+            Decimal("NaN"),
+            Decimal("Infinity"),
+            10.5,
+            10.555,
+            True,
+            False,
+        ):
+            bus = self._make_business_txn(
+                business_transaction_id="BUS-BAD-AMT",
+                order_id="ORD-BAD-AMT",
+                amount=bad_amount,
+            )
+            with self.assertRaises(DjangoValidationError):
+                bus.full_clean()
+
+            gw = self._make_gateway_txn(
+                gateway_transaction_id="GW-BAD-AMT",
+                order_id="ORD-BAD-AMT",
+                amount=bad_amount,
+            )
+            with self.assertRaises(DjangoValidationError):
+                gw.full_clean()
+
+    def test_orm_zero_filter_lookup_and_validate_constraints_succeed(self) -> None:
+        """Query lookups and CheckConstraint validation comparing against 0.00 must work."""
+        bus = self._make_business_txn(
+            business_transaction_id="BUS-Q-1",
+            order_id="ORD-Q-1",
+            amount=Decimal("25.00"),
+        )
+        bus.full_clean()
+        bus.save()
+        self.assertEqual(
+            BusinessTransaction.objects.filter(amount__gt=Decimal("0.00")).count(),
+            1,
+        )
+
+    def test_ordinary_orm_create_and_save_without_full_clean_rejects_10_555(self) -> None:
+        """objects.create() and save() without full_clean() reject 10.555 during ORM prep."""
+        with self.assertRaises(DjangoValidationError):
+            with transaction.atomic():
+                BusinessTransaction.objects.create(
+                    business_transaction_id="BUS-ORM-BAD",
+                    order_id="ORD-ORM-BAD",
+                    amount=Decimal("10.555"),
+                    currency=BusinessTransaction.Currency.USD,
+                    payment_status=BusinessTransaction.PaymentStatus.SUCCESS,
+                    transaction_date=self.aware_dt,
+                    created_by=self.user,
+                )
+        self.assertFalse(BusinessTransaction.objects.filter(order_id="ORD-ORM-BAD").exists())
+
+        with self.assertRaises(DjangoValidationError):
+            with transaction.atomic():
+                GatewayTransaction.objects.create(
+                    gateway_transaction_id="GW-ORM-BAD",
+                    order_id="ORD-ORM-BAD-2",
+                    amount=Decimal("10.555"),
+                    currency=GatewayTransaction.Currency.USD,
+                    payment_status=GatewayTransaction.PaymentStatus.SUCCESS,
+                    transaction_date=self.aware_dt,
+                    created_by=self.user,
+                )
+        self.assertFalse(GatewayTransaction.objects.filter(order_id="ORD-ORM-BAD-2").exists())
+
+        unsaved_bus = self._make_business_txn(
+            business_transaction_id="BUS-SAVE-BAD",
+            order_id="ORD-SAVE-BAD",
+            amount=Decimal("10.555"),
+        )
+        with self.assertRaises(DjangoValidationError):
+            with transaction.atomic():
+                unsaved_bus.save()
+
+        unsaved_gw = self._make_gateway_txn(
+            gateway_transaction_id="GW-SAVE-BAD",
+            order_id="ORD-SAVE-BAD-2",
+            amount=Decimal("10.555"),
+        )
+        with self.assertRaises(DjangoValidationError):
+            with transaction.atomic():
+                unsaved_gw.save()
+
+    def test_ordinary_orm_create_and_save_without_full_clean_accepts_10_500(self) -> None:
+        """objects.create() and save() without full_clean() normalize 10.500 to 10.50."""
+        bus = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-ORM-OK",
+            order_id="ORD-ORM-OK",
+            amount=Decimal("10.500"),
+            currency=BusinessTransaction.Currency.INR,
+            payment_status=BusinessTransaction.PaymentStatus.PENDING,
+            transaction_date=self.aware_dt,
+            created_by=self.user,
+        )
+        self.assertEqual(bus.amount, Decimal("10.50"))
+        bus.refresh_from_db()
+        self.assertEqual(bus.amount, Decimal("10.50"))
+
+        gw = self._make_gateway_txn(
+            gateway_transaction_id="GW-ORM-OK",
+            order_id="ORD-ORM-OK",
+            amount=Decimal("10.500"),
+        )
+        gw.save()
+        self.assertEqual(gw.amount, Decimal("10.50"))
+        gw.refresh_from_db()
+        self.assertEqual(gw.amount, Decimal("10.50"))
+
+    def test_queryset_update_precision_and_no_auto_refresh(self) -> None:
+        """QuerySet.update() rejects 10.555, stores 10.500 as 10.50, and does not auto-refresh."""
+        bus = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-UPD-1",
+            order_id="ORD-UPD-1",
+            amount=Decimal("25.00"),
+            currency=BusinessTransaction.Currency.INR,
+            payment_status=BusinessTransaction.PaymentStatus.SUCCESS,
+            transaction_date=self.aware_dt,
+            created_by=self.user,
+        )
+        gw = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-UPD-1",
+            order_id="ORD-UPD-1",
+            amount=Decimal("25.00"),
+            currency=GatewayTransaction.Currency.INR,
+            payment_status=GatewayTransaction.PaymentStatus.SUCCESS,
+            transaction_date=self.aware_dt,
+            created_by=self.user,
+        )
+
+        # Reject 10.555, float, and bool without modifying DB
+        for bad in (Decimal("10.555"), 10.5, True):
+            with self.assertRaises(DjangoValidationError):
+                with transaction.atomic():
+                    BusinessTransaction.objects.filter(pk=bus.pk).update(amount=bad)
+            with self.assertRaises(DjangoValidationError):
+                with transaction.atomic():
+                    GatewayTransaction.objects.filter(pk=gw.pk).update(amount=bad)
+
+        bus.refresh_from_db()
+        gw.refresh_from_db()
+        self.assertEqual(bus.amount, Decimal("25.00"))
+        self.assertEqual(gw.amount, Decimal("25.00"))
+
+        # Accept 10.500 -> stored as 10.50 in PostgreSQL; stale Python instance stays 25.00 until refresh
+        BusinessTransaction.objects.filter(pk=bus.pk).update(amount=Decimal("10.500"))
+        GatewayTransaction.objects.filter(pk=gw.pk).update(amount=Decimal("10.500"))
+        self.assertEqual(bus.amount, Decimal("25.00"))
+        self.assertEqual(gw.amount, Decimal("25.00"))
+        bus.refresh_from_db()
+        gw.refresh_from_db()
+        self.assertEqual(bus.amount, Decimal("10.50"))
+        self.assertEqual(gw.amount, Decimal("10.50"))
+
+        # QuerySet.update() with 0.00 or negative hits PostgreSQL CheckConstraint (IntegrityError)
+        for non_pos in (Decimal("0.00"), Decimal("-5.00")):
+            with self.assertRaises(IntegrityError):
+                with transaction.atomic():
+                    BusinessTransaction.objects.filter(pk=bus.pk).update(amount=non_pos)
+            with self.assertRaises(IntegrityError):
+                with transaction.atomic():
+                    GatewayTransaction.objects.filter(pk=gw.pk).update(amount=non_pos)
+
+        bus.refresh_from_db()
+        gw.refresh_from_db()
+        self.assertEqual(bus.amount, Decimal("10.50"))
+        self.assertEqual(gw.amount, Decimal("10.50"))
+
+    def test_db_check_constraints_reject_zero_negative_and_invalid_values(self) -> None:
+        """PostgreSQL CheckConstraints block 0, negative, bad currency/status, and empty IDs."""
+        for bad_amt in (Decimal("0.00"), Decimal("-1.00")):
+            with self.assertRaises(IntegrityError):
+                with transaction.atomic():
+                    BusinessTransaction.objects.create(
+                        business_transaction_id="BUS-CHK-1",
+                        order_id="ORD-CHK-1",
+                        amount=bad_amt,
+                        currency="INR",
+                        payment_status="SUCCESS",
+                        transaction_date=self.aware_dt,
+                    )
+            with self.assertRaises(IntegrityError):
+                with transaction.atomic():
+                    GatewayTransaction.objects.create(
+                        gateway_transaction_id="GW-CHK-1",
+                        order_id="ORD-CHK-1",
+                        amount=bad_amt,
+                        currency="USD",
+                        payment_status="PENDING",
+                        transaction_date=self.aware_dt,
+                    )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                BusinessTransaction.objects.create(
+                    business_transaction_id="BUS-CHK-CUR",
+                    order_id="ORD-CHK-CUR",
+                    amount=Decimal("10.00"),
+                    currency="EUR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                GatewayTransaction.objects.create(
+                    gateway_transaction_id="GW-CHK-ST",
+                    order_id="ORD-CHK-ST",
+                    amount=Decimal("10.00"),
+                    currency="INR",
+                    payment_status="CANCELLED",
+                    transaction_date=self.aware_dt,
+                )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                BusinessTransaction.objects.create(
+                    business_transaction_id="BUS-EMPTY-ORD",
+                    order_id="",
+                    amount=Decimal("10.00"),
+                    currency="INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                )
+
+    def test_unique_order_id_and_different_txn_ids_and_protect_constraints(self) -> None:
+        """One Business & one Gateway txn per order_id; different txn IDs allowed; PROTECT works."""
+        bus = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-PAIR-1",
+            order_id="ORD-PAIR-1",
+            amount=Decimal("100.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+            import_batch=self.bus_batch_ok,
+            created_by=self.user,
+        )
+        gw = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-PAIR-999",
+            order_id="ORD-PAIR-1",
+            amount=Decimal("100.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+            import_batch=self.gw_batch_ok,
+            created_by=self.user,
+        )
+        self.assertIn("BUS-PAIR-1", str(bus))
+        self.assertIn("GW-PAIR-999", str(gw))
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                BusinessTransaction.objects.create(
+                    business_transaction_id="BUS-PAIR-2",
+                    order_id="ORD-PAIR-1",
+                    amount=Decimal("100.00"),
+                    currency="USD",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                GatewayTransaction.objects.create(
+                    gateway_transaction_id="GW-PAIR-1000",
+                    order_id="ORD-PAIR-1",
+                    amount=Decimal("100.00"),
+                    currency="USD",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                )
+
+        with self.assertRaises(ProtectedError):
+            self.user.delete()
+        with self.assertRaises(ProtectedError):
+            self.bus_batch_ok.delete()
+        with self.assertRaises(ProtectedError):
+            self.gw_batch_ok.delete()
+
+    def test_full_clean_validates_import_batch_eligibility_and_aware_datetime(self) -> None:
+        """full_clean() rejects naive datetimes and ineligible/wrong-source ImportBatches."""
+        naive_txn = self._make_business_txn(
+            business_transaction_id="BUS-NAIVE",
+            order_id="ORD-NAIVE",
+            transaction_date=datetime(2026, 11, 28, 10, 0, 0),
+        )
+        with self.assertRaises(DjangoValidationError):
+            naive_txn.full_clean()
+
+        processing_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="proc.csv",
+            file_hash=hashlib.sha256(b"proc").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        failed_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="fail.csv",
+            file_hash=hashlib.sha256(b"fail").hexdigest(),
+            import_status=ImportBatch.ImportStatus.FAILED,
+        )
+        zero_success_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="empty_rows.csv",
+            file_hash=hashlib.sha256(b"zero").hexdigest(),
+            total_records=0,
+            successful_records=0,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+
+        for bad_batch in (processing_batch, failed_batch, zero_success_batch, self.gw_batch_ok):
+            txn = self._make_business_txn(
+                business_transaction_id="BUS-BAD-BATCH",
+                order_id="ORD-BAD-BATCH",
+                import_batch=bad_batch,
+            )
+            with self.assertRaises(DjangoValidationError):
+                txn.full_clean()
+
+        # Partial COMPLETED batch (successful_records >= 1) is eligible
+        good_partial_txn = self._make_business_txn(
+            business_transaction_id="BUS-GOOD-PARTIAL",
+            order_id="ORD-GOOD-PARTIAL",
+            import_batch=self.bus_batch_ok,
+        )
+        good_partial_txn.full_clean()
+
+        # Non-string, empty, >100 char, and control-char IDs plus bad currency/status fail full_clean
+        for kwargs in (
+            {"order_id": "   "},
+            {"order_id": "ORD-\x00BAD"},
+            {"order_id": "O" * 101},
+            {"business_transaction_id": "B" * 101},
+            {"currency": "EUR"},
+            {"payment_status": "CANCELLED"},
+            {"transaction_date": "2026-11-28"},
+        ):
+            bad_txn = self._make_business_txn(**kwargs)
+            with self.assertRaises(DjangoValidationError):
+                bad_txn.full_clean()
+
+        from apps.payments.validators import validate_payment_datetime
+        with self.assertRaises(DjangoValidationError):
+            validate_payment_datetime(12345)
+
+        # pre_save skips None / expression objects cleanly (and validate rejects None)
+        from django.db.models import F
+        amount_field = BusinessTransaction._meta.get_field("amount")
+        self.assertIsNone(amount_field.to_python(None))
+        dummy = self._make_business_txn(amount=F("amount"))
+        self.assertIsNotNone(amount_field.pre_save(dummy, add=False))
+
+
+class PaymentServiceAndAuditTests(TestCase):
+    """Verify service-layer float rejection, atomic AuditLog, and 409 IntegrityError handling."""
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(
+            username="pay_svc_user",
+            email="pay_svc@example.com",
+            password="StrongPassword#2026",
+        )
+        self.aware_dt = "2026-11-28T10:30:00+05:30"
+
+    def test_service_rejects_python_float_and_creates_atomic_audit_log(self) -> None:
+        """Services reject raw Python float and roll back txn if AuditLog fails."""
+        with self.assertRaises(DRFValidationError):
+            create_business_transaction(
+                user=self.user,
+                business_transaction_id="BUS-FLOAT-1",
+                order_id="ORD-FLOAT-1",
+                amount=10.5,
+                currency="INR",
+                payment_status="SUCCESS",
+                transaction_date=self.aware_dt,
+            )
+
+        with patch(
+            "apps.payments.services.record_audit_log",
+            side_effect=RuntimeError("simulated audit failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                create_business_transaction(
+                    user=self.user,
+                    business_transaction_id="BUS-ATOMIC-ROLLBACK",
+                    order_id="ORD-ATOMIC-ROLLBACK",
+                    amount="25.50",
+                    currency="USD",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                )
+        self.assertFalse(
+            BusinessTransaction.objects.filter(order_id="ORD-ATOMIC-ROLLBACK").exists()
+        )
+
+    def test_duplicate_rejection_persists_audit_log_on_precheck_and_integrity_error(self) -> None:
+        """Duplicate 409 persists AuditLog on both pre-check and concurrent IntegrityError."""
+        txn = create_gateway_transaction(
+            user=self.user,
+            gateway_transaction_id="GW-SVC-1",
+            order_id="ORD-SVC-1",
+            amount=Decimal("10.500"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+        )
+        self.assertEqual(txn.amount, Decimal("10.50"))
+        created_log = AuditLog.objects.get(
+            action="GATEWAY_TRANSACTION_CREATED",
+            entity_id=str(txn.id),
+        )
+        self.assertEqual(created_log.metadata["amount"], "10.50")
+
+        with self.assertRaises(DuplicateTransactionError):
+            create_gateway_transaction(
+                user=self.user,
+                gateway_transaction_id="GW-SVC-2",
+                order_id="ORD-SVC-1",
+                amount="10.50",
+                currency="INR",
+                payment_status="SUCCESS",
+                transaction_date=self.aware_dt,
+            )
+        self.assertEqual(
+            AuditLog.objects.filter(action="GATEWAY_TRANSACTION_DUPLICATE_REJECTED").count(),
+            1,
+        )
+
+        # Simulate race condition bypassing .exists() precheck and hitting DB IntegrityError
+        with patch.object(
+            BusinessTransaction.objects,
+            "filter",
+            return_value=BusinessTransaction.objects.none(),
+        ):
+            create_business_transaction(
+                user=self.user,
+                business_transaction_id="BUS-RACE-1",
+                order_id="ORD-RACE-1",
+                amount="50.00",
+                currency="USD",
+                payment_status="PENDING",
+                transaction_date=self.aware_dt,
+            )
+            with self.assertRaises(DuplicateTransactionError):
+                create_business_transaction(
+                    user=self.user,
+                    business_transaction_id="BUS-RACE-2",
+                    order_id="ORD-RACE-1",
+                    amount="50.00",
+                    currency="USD",
+                    payment_status="PENDING",
+                    transaction_date=self.aware_dt,
+                )
+
+        self.assertEqual(
+            AuditLog.objects.filter(action="BUSINESS_TRANSACTION_DUPLICATE_REJECTED").count(),
+            1,
+        )
+
+        # Concurrent GatewayTransaction race on gateway_transaction_id unique constraint -> 409
+        with patch.object(
+            GatewayTransaction.objects,
+            "filter",
+            return_value=GatewayTransaction.objects.none(),
+        ):
+            with self.assertRaises(DuplicateTransactionError):
+                create_gateway_transaction(
+                    user=self.user,
+                    gateway_transaction_id="GW-SVC-1",
+                    order_id="ORD-GW-RACE-NEW",
+                    amount="10.50",
+                    currency="INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                )
+
+        self.assertEqual(
+            AuditLog.objects.filter(action="GATEWAY_TRANSACTION_DUPLICATE_REJECTED").count(),
+            2,
+        )
+
+    def test_unrelated_integrity_errors_propagate_and_do_not_become_duplicate_409(self) -> None:
+        """Non-unique IntegrityErrors and unrelated table UniqueViolations must propagate."""
+        existing_log = AuditLog.objects.create(
+            user=self.user,
+            action="SEED_EVENT",
+            entity_type="SYSTEM",
+            entity_id="1",
+            description="Seed audit record for unrelated PK conflict test.",
+        )
+
+        # 1) Real PostgreSQL NotNullViolation (sqlstate 23502) from AuditLog failure
+        def _trigger_not_null(**_kwargs):
+            AuditLog.objects.create(
+                user=self.user,
+                action=None,
+                entity_type="BUSINESS_TRANSACTION",
+                description="broken",
+            )
+
+        with patch("apps.payments.services.record_audit_log", side_effect=_trigger_not_null):
+            with self.assertRaises(IntegrityError):
+                create_business_transaction(
+                    user=self.user,
+                    business_transaction_id="BUS-NOTNULL-1",
+                    order_id="ORD-NOTNULL-1",
+                    amount="15.00",
+                    currency="INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                )
+        self.assertFalse(BusinessTransaction.objects.filter(order_id="ORD-NOTNULL-1").exists())
+
+        # 2) Real PostgreSQL UniqueViolation (23505) on unrelated audit_logs_pkey constraint
+        def _trigger_audit_pkey_collision(**_kwargs):
+            AuditLog.objects.create(
+                id=existing_log.id,
+                user=self.user,
+                action="COLLISION",
+                entity_type="GATEWAY_TRANSACTION",
+                description="duplicate audit_logs PK",
+            )
+
+        with patch(
+            "apps.payments.services.record_audit_log",
+            side_effect=_trigger_audit_pkey_collision,
+        ):
+            with self.assertRaises(IntegrityError):
+                create_gateway_transaction(
+                    user=self.user,
+                    gateway_transaction_id="GW-UNREL-UV-1",
+                    order_id="ORD-UNREL-UV-1",
+                    amount="20.00",
+                    currency="USD",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                )
+        self.assertFalse(GatewayTransaction.objects.filter(order_id="ORD-UNREL-UV-1").exists())
+
+        # 3) Generic/synthetic IntegrityError without expected unique constraint metadata
+        with patch(
+            "apps.payments.services.record_audit_log",
+            side_effect=IntegrityError("unrelated check or foreign key constraint failed"),
+        ):
+            with self.assertRaises(IntegrityError):
+                create_business_transaction(
+                    user=self.user,
+                    business_transaction_id="BUS-SYNTH-IE-1",
+                    order_id="ORD-SYNTH-IE-1",
+                    amount="30.00",
+                    currency="INR",
+                    payment_status="PENDING",
+                    transaction_date=self.aware_dt,
+                )
+        self.assertFalse(BusinessTransaction.objects.filter(order_id="ORD-SYNTH-IE-1").exists())
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action__in=[
+                    "BUSINESS_TRANSACTION_DUPLICATE_REJECTED",
+                    "GATEWAY_TRANSACTION_DUPLICATE_REJECTED",
+                ]
+            ).count(),
+            0,
+        )
+
+    def test_is_expected_unique_violation_requires_both_class_and_sqlstate(self) -> None:
+        """Both psycopg.errors.UniqueViolation AND sqlstate=='23505' AND expected constraint are required."""
+        from types import SimpleNamespace
+        from psycopg import errors as psycopg_errors
+
+        class _NonUniqueWith23505(Exception):
+            sqlstate = "23505"
+            diag = SimpleNamespace(constraint_name="business_transactions_order_id_key")
+
+        class _WrongSqlstateUniqueViolation(psycopg_errors.UniqueViolation):
+            sqlstate = "23503"
+            diag = SimpleNamespace(constraint_name="business_transactions_order_id_key")
+
+        # 1) Wrong exception class even with matching sqlstate='23505' and expected constraint name -> False
+        err_non_uv = IntegrityError("not a UniqueViolation")
+        err_non_uv.__cause__ = _NonUniqueWith23505("non-UniqueViolation cause")
+        self.assertFalse(
+            _is_expected_unique_violation(
+                err_non_uv,
+                expected_constraints=BUSINESS_UNIQUE_CONSTRAINTS,
+            )
+        )
+
+        # 2) UniqueViolation instance with mismatched sqlstate != '23505' and expected constraint -> False
+        err_wrong_state = IntegrityError("wrong sqlstate")
+        err_wrong_state.__cause__ = _WrongSqlstateUniqueViolation("mismatched sqlstate")
+        self.assertFalse(
+            _is_expected_unique_violation(
+                err_wrong_state,
+                expected_constraints=BUSINESS_UNIQUE_CONSTRAINTS,
+            )
+        )
+
+        # Propagates through create_business_transaction instead of returning 409
+        with patch("apps.payments.services.record_audit_log", side_effect=err_non_uv):
+            with self.assertRaises(IntegrityError):
+                create_business_transaction(
+                    user=self.user,
+                    business_transaction_id="BUS-PARTIAL-IE",
+                    order_id="ORD-PARTIAL-IE",
+                    amount="40.00",
+                    currency="INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                )
+
+
+class PaymentAdminTests(TestCase):
+    """Verify BusinessTransactionAdmin and GatewayTransactionAdmin are strictly read-only."""
+
+    def test_payment_admins_disallow_add_change_delete(self) -> None:
+        admin_user = User.objects.create_superuser(
+            username="pay_admin_view",
+            email="pay_admin_view@example.com",
+            password="StrongPassword#2026",
+        )
+        factory = RequestFactory()
+        site = AdminSite()
+
+        for model_cls, admin_cls in (
+            (BusinessTransaction, BusinessTransactionAdmin),
+            (GatewayTransaction, GatewayTransactionAdmin),
+        ):
+            model_admin = admin_cls(model_cls, site)
+            req = factory.get("/admin/payments/")
+            req.user = admin_user
+            self.assertTrue(model_admin.has_view_permission(req))
+            self.assertFalse(model_admin.has_add_permission(req))
+            self.assertFalse(model_admin.has_change_permission(req))
+            self.assertFalse(model_admin.has_delete_permission(req))
+
+
+class PaymentApiAndIntegrationTests(APITestCase):
+    """Verify Phase 4 endpoints, DecimalSafeJSONParser, 409 conflicts, RBAC, filters, and lookup."""
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_superuser(
+            username="pay_api_admin",
+            email="pay_api_admin@example.com",
+            password="StrongPassword#2026",
+        )
+        self.finance = User.objects.create_user(
+            username="pay_api_finance",
+            email="pay_api_finance@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.inactive_finance = User.objects.create_user(
+            username="pay_api_inactive",
+            email="pay_api_inactive@example.com",
+            password="StrongPassword#2026",
+            is_active=False,
+        )
+        self.admin_token = Token.objects.create(user=self.admin)
+        self.finance_token = Token.objects.create(user=self.finance)
+        self.inactive_token = Token.objects.create(user=self.inactive_finance)
+
+        self.business_list_url = reverse("business-transaction-list-create")
+        self.gateway_list_url = reverse("gateway-transaction-list-create")
+        self.order_lookup_url = reverse("payment-order-lookup")
+
+    def _auth_as(self, token: Token | None) -> None:
+        if token is None:
+            self.client.credentials()
+        else:
+            self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+
+    def test_permissions_enforce_active_admin_or_finance_only(self) -> None:
+        """Unauthenticated -> 401, inactive -> 401, active ADMIN/FINANCE -> 200."""
+        self._auth_as(None)
+        self.assertEqual(self.client.get(self.business_list_url).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(self.client.get(self.gateway_list_url).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(
+            self.client.get(f"{self.order_lookup_url}?order_id=ORD-1").status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        self._auth_as(self.inactive_token)
+        self.assertEqual(self.client.get(self.business_list_url).status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self._auth_as(self.finance_token)
+        self.assertEqual(self.client.get(self.business_list_url).status_code, status.HTTP_200_OK)
+
+        self._auth_as(self.admin_token)
+        self.assertEqual(self.client.get(self.gateway_list_url).status_code, status.HTTP_200_OK)
+
+    def test_json_decimal_safe_parser_precision_and_booleans(self) -> None:
+        """JSON 10/10.5/10.50/10.500 return 201 formatted Decimal strings; 10.555/bool/NaN return 400."""
+        self._auth_as(self.finance_token)
+
+        valid_raw_amounts = [
+            ("10", "10.00"),
+            ("10.5", "10.50"),
+            ("10.50", "10.50"),
+            ("10.500", "10.50"),
+            ('"10.50"', "10.50"),
+            ('"10.500"', "10.50"),
+        ]
+        for idx, (raw_json_num, expected_str) in enumerate(valid_raw_amounts, start=1):
+            body = (
+                '{"business_transaction_id": "BUS-JS-' + str(idx) + '", '
+                '"order_id": "ORD-JS-' + str(idx) + '", '
+                '"amount": ' + raw_json_num + ', '
+                '"currency": "INR", '
+                '"payment_status": "SUCCESS", '
+                '"transaction_date": "2026-11-28T10:15:00+05:30"}'
+            )
+            res = self.client.post(self.business_list_url, data=body, content_type="application/json")
+            self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+            self.assertEqual(res.data["amount"], expected_str)
+
+        invalid_raw_amounts = [
+            "10.555",
+            '"10.555"',
+            "true",
+            "false",
+            "NaN",
+            "Infinity",
+            '"NaN"',
+            '"Infinity"',
+            "0",
+            "-1.00",
+            "10000000000.00",
+            "1e50",
+        ]
+        for idx, bad_json_num in enumerate(invalid_raw_amounts, start=1):
+            body = (
+                '{"business_transaction_id": "BUS-BADJS-' + str(idx) + '", '
+                '"order_id": "ORD-BADJS-' + str(idx) + '", '
+                '"amount": ' + bad_json_num + ', '
+                '"currency": "INR", '
+                '"payment_status": "SUCCESS", '
+                '"transaction_date": "2026-11-28T10:15:00+05:30"}'
+            )
+            res = self.client.post(self.business_list_url, data=body, content_type="application/json")
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, (bad_json_num, res.data))
+
+        bad_json_res = self.client.post(
+            self.business_list_url,
+            data="{not-json",
+            content_type="application/json",
+        )
+        self.assertEqual(bad_json_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_duplicate_conflicts_return_409_and_persist_audit_log(self) -> None:
+        """Duplicate order_id or transaction_id returns HTTP 409 and records AuditLog."""
+        self._auth_as(self.admin_token)
+        payload = {
+            "gateway_transaction_id": "GW-DUP-1",
+            "order_id": "ORD-DUP-1",
+            "amount": "250.00",
+            "currency": "USD",
+            "payment_status": "PENDING",
+            "transaction_date": "2026-11-28T10:00:00Z",
+        }
+        first = self.client.post(self.gateway_list_url, data=json.dumps(payload), content_type="application/json")
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED)
+
+        # Duplicate order_id with different gateway_transaction_id -> 409
+        dup_order = {**payload, "gateway_transaction_id": "GW-DUP-2"}
+        second = self.client.post(self.gateway_list_url, data=json.dumps(dup_order), content_type="application/json")
+        self.assertEqual(second.status_code, status.HTTP_409_CONFLICT)
+
+        # Duplicate gateway_transaction_id with different order_id -> 409
+        dup_txn_id = {**payload, "order_id": "ORD-DUP-2"}
+        third = self.client.post(self.gateway_list_url, data=json.dumps(dup_txn_id), content_type="application/json")
+        self.assertEqual(third.status_code, status.HTTP_409_CONFLICT)
+
+        self.assertEqual(
+            AuditLog.objects.filter(action="GATEWAY_TRANSACTION_DUPLICATE_REJECTED").count(),
+            2,
+        )
+
+        # Unrelated DB IntegrityError during API POST must NOT be converted to HTTP 409
+        def _trigger_unrelated_db_error(**_kwargs):
+            AuditLog.objects.create(
+                user=self.admin,
+                action=None,
+                entity_type="BUSINESS_TRANSACTION",
+                description="unrelated integrity failure",
+            )
+
+        with patch(
+            "apps.payments.services.record_audit_log",
+            side_effect=_trigger_unrelated_db_error,
+        ):
+            with self.assertRaises(IntegrityError):
+                self.client.post(
+                    self.business_list_url,
+                    data=json.dumps(
+                        {
+                            "business_transaction_id": "BUS-API-UNREL-IE",
+                            "order_id": "ORD-API-UNREL-IE",
+                            "amount": "55.00",
+                            "currency": "INR",
+                            "payment_status": "SUCCESS",
+                            "transaction_date": "2026-11-28T10:00:00Z",
+                        }
+                    ),
+                    content_type="application/json",
+                )
+        self.assertFalse(
+            BusinessTransaction.objects.filter(order_id="ORD-API-UNREL-IE").exists()
+        )
+        self.assertEqual(
+            AuditLog.objects.filter(action="BUSINESS_TRANSACTION_DUPLICATE_REJECTED").count(),
+            0,
+        )
+
+    def test_order_lookup_case_sensitivity_and_missing_cases(self) -> None:
+        """Order lookup matches via exact case-sensitive order_id and handles partial/missing orders."""
+        self._auth_as(self.finance_token)
+        create_business_transaction(
+            user=self.finance,
+            business_transaction_id="BUS-UPPER",
+            order_id="ORD-Case-1",
+            amount="120.00",
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date="2026-11-28T10:00:00+05:30",
+        )
+        create_gateway_transaction(
+            user=self.finance,
+            gateway_transaction_id="GW-UPPER",
+            order_id="ORD-Case-1",
+            amount="120.00",
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date="2026-11-28T10:00:05+05:30",
+        )
+        create_business_transaction(
+            user=self.finance,
+            business_transaction_id="BUS-LOWER",
+            order_id="ord-case-1",
+            amount="99.00",
+            currency="USD",
+            payment_status="FAILED",
+            transaction_date="2026-11-28T10:01:00+05:30",
+        )
+
+        # Exact uppercase/mixed match returns both
+        res_upper = self.client.get(f"{self.order_lookup_url}?order_id=ORD-Case-1")
+        self.assertEqual(res_upper.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_upper.data["has_business_transaction"])
+        self.assertTrue(res_upper.data["has_gateway_transaction"])
+        self.assertEqual(res_upper.data["business_transaction"]["business_transaction_id"], "BUS-UPPER")
+        self.assertEqual(res_upper.data["gateway_transaction"]["gateway_transaction_id"], "GW-UPPER")
+
+        # Lowercase variant does NOT collide or silently uppercase
+        res_lower = self.client.get(f"{self.order_lookup_url}?order_id=ord-case-1")
+        self.assertEqual(res_lower.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_lower.data["has_business_transaction"])
+        self.assertFalse(res_lower.data["has_gateway_transaction"])
+        self.assertIsNone(res_lower.data["gateway_transaction"])
+
+        # Missing or blank order_id -> 400; unknown order_id -> 404
+        self.assertEqual(self.client.get(self.order_lookup_url).status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            self.client.get(f"{self.order_lookup_url}?order_id=%20%20").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.get(f"{self.order_lookup_url}?order_id=DOES-NOT-EXIST").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_date_filters_and_query_parameter_validation(self) -> None:
+        """Filters require aware ISO-8601 timestamps, reject date-only/naive/inverted ranges."""
+        self._auth_as(self.finance_token)
+        create_business_transaction(
+            user=self.finance,
+            business_transaction_id="BUS-DT-1",
+            order_id="ORD-DT-1",
+            amount="10.00",
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date="2026-11-28T09:00:00Z",
+        )
+        create_business_transaction(
+            user=self.finance,
+            business_transaction_id="BUS-DT-2",
+            order_id="ORD-DT-2",
+            amount="20.00",
+            currency="USD",
+            payment_status="FAILED",
+            transaction_date="2026-11-28T12:00:00Z",
+        )
+
+        # Valid range + currency filter
+        res = self.client.get(
+            f"{self.business_list_url}?currency=USD&date_from=2026-11-28T11:00:00Z&date_to=2026-11-28T13:00:00Z"
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["count"], 1)
+        self.assertEqual(res.data["results"][0]["order_id"], "ORD-DT-2")
+
+        # Equal boundary date_from == date_to returns exact timestamp match
+        eq_res = self.client.get(
+            f"{self.business_list_url}?date_from=2026-11-28T09:00:00Z&date_to=2026-11-28T09:00:00Z"
+        )
+        self.assertEqual(eq_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(eq_res.data["count"], 1)
+
+        # Invalid filters -> 400
+        for bad_query in (
+            "?date_from=2026-11-28T10:00:00",  # naive
+            "?date_from=2026-11-28",  # date-only
+            "?date_to=2026-11-28",  # date-only
+            "?date_from=2026-11-28T15:00:00Z&date_to=2026-11-28T10:00:00Z",  # date_from > date_to
+            "?currency=EUR",
+            "?currency=inr",
+            "?payment_status=CANCELLED",
+            "?import_batch=abc",
+            "?import_batch=0",
+            "?order_id=%20",
+        ):
+            bad_res = self.client.get(f"{self.business_list_url}{bad_query}")
+            self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST, bad_query)
+
+    def test_import_batch_linkage_mass_assignment_immutability_and_pagination(self) -> None:
+        """Verify batch eligibility enforcement, immutability (405), mass assignment (400), and pagination."""
+        self._auth_as(self.admin_token)
+
+        eligible_bus_batch = ImportBatch.objects.create(
+            uploaded_by=self.admin,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="eligible_partial.csv",
+            file_hash=hashlib.sha256(b"eligible-partial").hexdigest(),
+            total_records=3,
+            successful_records=2,
+            failed_records=1,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        ineligible_zero_batch = ImportBatch.objects.create(
+            uploaded_by=self.admin,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="zero_rows.csv",
+            file_hash=hashlib.sha256(b"zero-rows").hexdigest(),
+            total_records=0,
+            successful_records=0,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        wrong_source_batch = ImportBatch.objects.create(
+            uploaded_by=self.admin,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="gw.csv",
+            file_hash=hashlib.sha256(b"wrong-src").hexdigest(),
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+
+        # Ineligible batch -> 400; wrong source -> 400; non-existent -> 400
+        for bad_batch_id in (ineligible_zero_batch.id, wrong_source_batch.id, 999999):
+            res = self.client.post(
+                self.business_list_url,
+                data=json.dumps(
+                    {
+                        "business_transaction_id": f"BUS-B-{bad_batch_id}",
+                        "order_id": f"ORD-B-{bad_batch_id}",
+                        "amount": "15.00",
+                        "currency": "INR",
+                        "payment_status": "SUCCESS",
+                        "transaction_date": "2026-11-28T10:00:00Z",
+                        "import_batch_id": bad_batch_id,
+                    }
+                ),
+                content_type="application/json",
+            )
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Mass assignment blocked
+        mass_res = self.client.post(
+            self.business_list_url,
+            data=json.dumps(
+                {
+                    "business_transaction_id": "BUS-MASS",
+                    "order_id": "ORD-MASS",
+                    "amount": "15.00",
+                    "currency": "INR",
+                    "payment_status": "SUCCESS",
+                    "transaction_date": "2026-11-28T10:00:00Z",
+                    "created_by": 999,
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(mass_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Valid eligible partial batch link -> 201 + detail view + immutability 405
+        created = self.client.post(
+            self.business_list_url,
+            data=json.dumps(
+                {
+                    "business_transaction_id": "BUS-ELIG-1",
+                    "order_id": "ORD-ELIG-1",
+                    "amount": "15.00",
+                    "currency": "INR",
+                    "payment_status": "SUCCESS",
+                    "transaction_date": "2026-11-28T10:00:00Z",
+                    "import_batch_id": eligible_bus_batch.id,
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(created.data["import_batch"]["id"], eligible_bus_batch.id)
+
+        detail_url = reverse("business-transaction-detail", kwargs={"pk": created.data["id"]})
+        self.assertEqual(self.client.get(detail_url).status_code, status.HTTP_200_OK)
+        self.assertEqual(self.client.patch(detail_url, {}).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertEqual(self.client.delete(detail_url).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        # Pagination check (create 54 more records = 55 total; PAGE_SIZE=50)
+        for i in range(2, 56):
+            BusinessTransaction.objects.create(
+                business_transaction_id=f"BUS-PG-{i}",
+                order_id=f"ORD-PG-{i}",
+                amount=Decimal("10.00"),
+                currency="INR",
+                payment_status="SUCCESS",
+                transaction_date=datetime(2026, 11, 28, 10, 0, i % 60, tzinfo=timezone.utc),
+                import_batch=eligible_bus_batch,
+                created_by=self.admin,
+            )
+
+        page1 = self.client.get(self.business_list_url)
+        self.assertEqual(page1.status_code, status.HTTP_200_OK)
+        self.assertEqual(page1.data["count"], 55)
+        self.assertEqual(len(page1.data["results"]), 50)
+        self.assertIsNotNone(page1.data["next"])
+
+        page2 = self.client.get(f"{self.business_list_url}?page=2")
+        self.assertEqual(page2.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(page2.data["results"]), 5)
+
+        # Bounded queries (no N+1): 1 count + 1 select_related list query (+ 1 auth token query)
+        with self.assertNumQueries(3):
+            self.client.get(f"{self.business_list_url}?import_batch={eligible_bus_batch.id}")
+
+        # Filter by business_transaction_id
+        by_bus_id = self.client.get(f"{self.business_list_url}?business_transaction_id=BUS-ELIG-1")
+        self.assertEqual(by_bus_id.status_code, status.HTTP_200_OK)
+        self.assertEqual(by_bus_id.data["count"], 1)
+
+    def test_gateway_api_list_detail_filters_validation_and_empty_json(self) -> None:
+        """Verify Gateway list/detail/filters, 405 immutability, empty JSON, and invalid fields."""
+        self._auth_as(self.finance_token)
+        gw_batch = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="gw_elig.csv",
+            file_hash=hashlib.sha256(b"gw-elig").hexdigest(),
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+
+        # Empty JSON body -> 400 (required fields validation)
+        empty_res = self.client.post(self.gateway_list_url, data="", content_type="application/json")
+        self.assertEqual(empty_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Invalid field payloads return 400 on both Business and Gateway APIs
+        bad_payloads = [
+            {"order_id": "   "},
+            {"currency": "inr"},
+            {"payment_status": "success"},
+            {"transaction_date": "2026-11-28"},
+            {"transaction_date": "2026-11-28T10:00:00"},
+            {"transaction_date": 12345},
+        ]
+        for override in bad_payloads:
+            payload = {
+                "gateway_transaction_id": "GW-INV-1",
+                "order_id": "ORD-INV-1",
+                "amount": "10.00",
+                "currency": "INR",
+                "payment_status": "SUCCESS",
+                "transaction_date": "2026-11-28T10:00:00Z",
+                **override,
+            }
+            res = self.client.post(
+                self.gateway_list_url,
+                data=json.dumps(payload),
+                content_type="application/json",
+            )
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, override)
+
+        # Blank business_transaction_id / gateway_transaction_id -> 400
+        self.assertEqual(
+            self.client.post(
+                self.business_list_url,
+                data=json.dumps(
+                    {
+                        "business_transaction_id": "   ",
+                        "order_id": "ORD-INV-BID",
+                        "amount": "10.00",
+                        "currency": "INR",
+                        "payment_status": "SUCCESS",
+                        "transaction_date": "2026-11-28T10:00:00Z",
+                    }
+                ),
+                content_type="application/json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.post(
+                self.gateway_list_url,
+                data=json.dumps(
+                    {
+                        "gateway_transaction_id": "   ",
+                        "order_id": "ORD-INV-GID",
+                        "amount": "10.00",
+                        "currency": "INR",
+                        "payment_status": "SUCCESS",
+                        "transaction_date": "2026-11-28T10:00:00Z",
+                    }
+                ),
+                content_type="application/json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Valid Gateway create + detail + list filters + 405 immutability
+        created = self.client.post(
+            self.gateway_list_url,
+            data=json.dumps(
+                {
+                    "gateway_transaction_id": "GW-DETAIL-1",
+                    "order_id": "ORD-GW-DETAIL-1",
+                    "amount": "75.50",
+                    "currency": "USD",
+                    "payment_status": "SUCCESS",
+                    "transaction_date": "2026-11-28T11:00:00Z",
+                    "import_batch_id": gw_batch.id,
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+        gw_id = created.data["id"]
+
+        detail_url = reverse("gateway-transaction-detail", kwargs={"pk": gw_id})
+        detail_res = self.client.get(detail_url)
+        self.assertEqual(detail_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_res.data["gateway_transaction_id"], "GW-DETAIL-1")
+        self.assertEqual(self.client.patch(detail_url, {}).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertEqual(self.client.delete(detail_url).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        filtered = self.client.get(
+            f"{self.gateway_list_url}?gateway_transaction_id=GW-DETAIL-1&payment_status=SUCCESS"
+        )
+        self.assertEqual(filtered.status_code, status.HTTP_200_OK)
+        self.assertEqual(filtered.data["count"], 1)
+
+        # Service-layer validation checks for non-amount fields
+        for bad_kwargs in (
+            {"business_transaction_id": 123},
+            {"order_id": 123},
+            {"currency": "EUR"},
+            {"payment_status": "BAD"},
+            {"transaction_date": "2026-11-28"},
+            {"import_batch": gw_batch},
+        ):
+            svc_args = {
+                "user": self.finance,
+                "business_transaction_id": "BUS-SVC-VAL",
+                "order_id": "ORD-SVC-VAL",
+                "amount": "10.00",
+                "currency": "INR",
+                "payment_status": "SUCCESS",
+                "transaction_date": "2026-11-28T10:00:00Z",
+                **bad_kwargs,
+            }
+            with self.assertRaises(DRFValidationError):
+                create_business_transaction(**svc_args)

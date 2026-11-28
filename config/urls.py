@@ -23,6 +23,7 @@ urlpatterns = [
     path("api/health/", health_check, name="health-check"),
     path("api/", include("apps.users.urls")),
     path("api/imports/", include("apps.imports.urls")),
+    path("api/payments/", include("apps.payments.urls")),
     path("api/reconciliation/", include("apps.reconciliation.urls")),
     path("api/exceptions/", include("apps.exceptions.urls")),
     path("api/reports/", include("apps.reports.urls")),
