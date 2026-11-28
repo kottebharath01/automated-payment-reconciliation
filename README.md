@@ -94,6 +94,13 @@ Copy-Item .env.example .env
 - `POST /api/users/<id>/activate/` — Activate a user account.
 - `POST /api/users/<id>/deactivate/` — Deactivate a user account and revoke its token.
 
+### Import Batch Management (`ADMIN` & `FINANCE`)
+- `GET /api/imports/batches/` — Paginated shared import batch list (supports `?source_type=` and `?import_status=` filters).
+- `GET /api/imports/batches/<id>/` — View import batch metadata and uploader details.
+- `GET /api/imports/batches/<id>/results/` — View import counts, warnings, and reconciliation eligibility (`COMPLETED` and `successful_records >= 1`).
+
+> **V1 Import & Financial Rules:** Supported currencies are `INR` and `USD` only; CSV files (UTF-8 / UTF-8-BOM) up to a maximum upload size of 10 MB are read and SHA-256 hashed incrementally in 64 KB chunks, with those chunks retained in memory for subsequent CSV processing (bounded in-memory processing, not fully streaming CSV parsing). Monetary amounts are validated with Python `Decimal` (up to 2 decimal places, rejecting `NaN`/`Infinity`). Duplicate `PROCESSING` or `COMPLETED` uploads for the same `(source_type, file_hash)` return `HTTP 409 Conflict`, while `FAILED` imports remain retryable.
+
 ## Running Tests & Coverage
 
 ```powershell
