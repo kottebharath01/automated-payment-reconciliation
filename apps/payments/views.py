@@ -1,5 +1,6 @@
 """API views for Business Transactions, Gateway Transactions, and Order Lookup."""
 
+from django.db.models import Prefetch
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.pagination import PageNumberPagination
@@ -7,9 +8,17 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.payments.models import BusinessTransaction, GatewayTransaction
+from apps.payments.models import (
+    BankSettlement,
+    BankSettlementItem,
+    BusinessTransaction,
+    GatewayTransaction,
+)
 from apps.payments.parsers import DecimalSafeJSONParser
 from apps.payments.serializers import (
+    BankSettlementDetailSerializer,
+    BankSettlementItemSerializer,
+    BankSettlementSerializer,
     BusinessTransactionSerializer,
     CreateBusinessTransactionSerializer,
     CreateGatewayTransactionSerializer,
@@ -22,6 +31,10 @@ from apps.payments.services import (
     get_business_transactions_queryset,
     get_gateway_transactions_queryset,
     get_transactions_by_order_id,
+)
+from apps.payments.settlement_services import (
+    get_bank_settlement_items_queryset,
+    get_bank_settlements_queryset,
 )
 from apps.users.permissions import IsAdminOrFinanceRole
 
@@ -145,3 +158,66 @@ class OrderTransactionLookupView(APIView):
             OrderTransactionPairSerializer(pair).data,
             status=status.HTTP_200_OK,
         )
+
+
+class BankSettlementListView(APIView):
+    """List paginated Bank Settlements with optional filters (ADMIN & FINANCE)."""
+
+    permission_classes = [IsAdminOrFinanceRole]
+
+    def get(self, request: Request) -> Response:
+        queryset = get_bank_settlements_queryset(
+            settlement_reference=request.query_params.get("settlement_reference"),
+            currency=request.query_params.get("currency"),
+            settlement_date=request.query_params.get("settlement_date"),
+            date_from=request.query_params.get("date_from"),
+            date_to=request.query_params.get("date_to"),
+            import_batch_id=request.query_params.get("import_batch"),
+        )
+        paginator = PageNumberPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        serializer = BankSettlementSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+
+class BankSettlementDetailView(APIView):
+    """Retrieve a single Bank Settlement and its ordered settlement items (ADMIN & FINANCE)."""
+
+    permission_classes = [IsAdminOrFinanceRole]
+
+    def get(self, request: Request, pk: int) -> Response:
+        items_prefetch = Prefetch(
+            "items",
+            queryset=BankSettlementItem.objects.select_related("gateway_transaction").order_by(
+                "row_number", "id"
+            ),
+        )
+        settlement = get_object_or_404(
+            get_bank_settlements_queryset().prefetch_related(items_prefetch),
+            pk=pk,
+        )
+        return Response(
+            BankSettlementDetailSerializer(settlement).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class BankSettlementItemListView(APIView):
+    """List paginated Bank Settlement Items with optional filters (ADMIN & FINANCE)."""
+
+    permission_classes = [IsAdminOrFinanceRole]
+
+    def get(self, request: Request) -> Response:
+        queryset = get_bank_settlement_items_queryset(
+            settlement_reference=request.query_params.get("settlement_reference"),
+            gateway_transaction_id=request.query_params.get("gateway_transaction_id"),
+            currency=request.query_params.get("currency"),
+            settlement_date=request.query_params.get("settlement_date"),
+            date_from=request.query_params.get("date_from"),
+            date_to=request.query_params.get("date_to"),
+            import_batch_id=request.query_params.get("import_batch"),
+        )
+        paginator = PageNumberPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        serializer = BankSettlementItemSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)

@@ -1,5 +1,6 @@
 """Database models for Business and Gateway payment transactions."""
 
+from datetime import date, datetime
 from decimal import Decimal
 
 from django.conf import settings
@@ -7,6 +8,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import models
 
 from apps.imports.models import ImportBatch
+from apps.imports.validators import CsvValidationError, validate_settlement_date
 from apps.payments.fields import MonetaryDecimalField
 from apps.payments.validators import (
     validate_import_batch_eligibility,
@@ -229,4 +231,238 @@ class GatewayTransaction(BasePaymentTransaction):
         return (
             f"GatewayTxn {self.gateway_transaction_id} "
             f"(order={self.order_id}, {self.currency} {self.amount})"
+        )
+
+
+class BankSettlement(models.Model):
+    """Represents a bank settlement payout header grouped by unique settlement_reference."""
+
+    settlement_reference = models.CharField(max_length=100, unique=True)
+    settlement_date = models.DateField(db_index=True)
+    currency = models.CharField(
+        max_length=3,
+        choices=BasePaymentTransaction.Currency.choices,
+    )
+    gross_amount = MonetaryDecimalField(max_digits=12, decimal_places=2)
+    fee_amount = MonetaryDecimalField(max_digits=12, decimal_places=2, allow_zero=True)
+    refund_amount = MonetaryDecimalField(max_digits=12, decimal_places=2, allow_zero=True)
+    adjustment_amount = MonetaryDecimalField(
+        max_digits=12,
+        decimal_places=2,
+        allow_zero=True,
+        allow_negative=True,
+    )
+    net_amount = MonetaryDecimalField(
+        max_digits=12,
+        decimal_places=2,
+        allow_zero=True,
+        allow_negative=True,
+    )
+    import_batch = models.ForeignKey(
+        "imports.ImportBatch",
+        on_delete=models.PROTECT,
+        related_name="bank_settlements",
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="created_bank_settlements",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "bank_settlements"
+        ordering = ["-settlement_date", "-id"]
+        indexes = [
+            models.Index(
+                fields=["currency", "settlement_date"],
+                name="payments_bank_curr_date_idx",
+            ),
+            models.Index(
+                fields=["import_batch", "currency"],
+                name="payments_bank_batch_curr_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(currency__in=["INR", "USD"]),
+                name="payments_bank_settle_valid_currency",
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(settlement_reference=""),
+                name="payments_bank_settle_non_empty_ref",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(gross_amount__gt=Decimal("0.00")),
+                name="payments_bank_settle_pos_gross",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(fee_amount__gte=Decimal("0.00")),
+                name="payments_bank_settle_nonneg_fee",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(refund_amount__gte=Decimal("0.00")),
+                name="payments_bank_settle_nonneg_refund",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    net_amount=(
+                        models.F("gross_amount")
+                        - models.F("fee_amount")
+                        - models.F("refund_amount")
+                        + models.F("adjustment_amount")
+                    )
+                ),
+                name="payments_bank_settle_valid_net_formula",
+            ),
+        ]
+
+    def clean(self) -> None:
+        """Validate reference, settlement_date, currency, amounts, formula, and BANK batch."""
+        super().clean()
+        errors: dict[str, list[str]] = {}
+
+        try:
+            self.settlement_reference = validate_transaction_identifier(
+                self.settlement_reference,
+                field_name="settlement_reference",
+            )
+        except DjangoValidationError as exc:
+            errors["settlement_reference"] = exc.messages
+
+        if isinstance(self.settlement_date, datetime):
+            errors["settlement_date"] = ["settlement_date must be a YYYY-MM-DD date, not datetime."]
+        elif isinstance(self.settlement_date, str):
+            try:
+                self.settlement_date = validate_settlement_date(self.settlement_date)
+            except CsvValidationError as exc:
+                errors["settlement_date"] = [exc.message]
+        elif not isinstance(self.settlement_date, date):
+            errors["settlement_date"] = ["settlement_date must be a valid YYYY-MM-DD date."]
+
+        try:
+            self.currency = validate_payment_currency(self.currency)
+        except DjangoValidationError as exc:
+            errors["currency"] = exc.messages
+
+        amount_specs = (
+            ("gross_amount", False, False),
+            ("fee_amount", True, False),
+            ("refund_amount", True, False),
+            ("adjustment_amount", True, True),
+            ("net_amount", True, True),
+        )
+        for field_name, allow_zero, allow_negative in amount_specs:
+            try:
+                validated = validate_monetary_amount(
+                    getattr(self, field_name),
+                    field_name=field_name,
+                    allow_zero=allow_zero,
+                    allow_negative=allow_negative,
+                )
+                setattr(self, field_name, validated)
+            except DjangoValidationError as exc:
+                errors[field_name] = exc.messages
+
+        if not any(f in errors for f, _, _ in amount_specs):
+            expected_net = (
+                self.gross_amount
+                - self.fee_amount
+                - self.refund_amount
+                + self.adjustment_amount
+            )
+            if self.net_amount != expected_net:
+                errors["net_amount"] = [
+                    f"net_amount ({self.net_amount:.2f}) does not match expected formula value "
+                    f"({expected_net:.2f})."
+                ]
+
+        if self.import_batch_id is not None:
+            batch = self.import_batch
+            if batch.source_type != ImportBatch.SourceType.BANK:
+                errors["import_batch"] = [
+                    f"ImportBatch #{batch.id} has source_type '{batch.source_type}', expected 'BANK'."
+                ]
+            elif batch.import_status == ImportBatch.ImportStatus.FAILED:
+                errors["import_batch"] = [
+                    f"ImportBatch #{batch.id} is FAILED and cannot hold settlements."
+                ]
+
+        if errors:
+            raise DjangoValidationError(errors)
+
+    def __str__(self) -> str:
+        return (
+            f"BankSettlement {self.settlement_reference} "
+            f"({self.settlement_date}, {self.currency} net={self.net_amount})"
+        )
+
+
+class BankSettlementItem(models.Model):
+    """Represents a single gateway transaction settlement line within a BankSettlement."""
+
+    settlement = models.ForeignKey(
+        BankSettlement,
+        on_delete=models.PROTECT,
+        related_name="items",
+    )
+    gateway_transaction = models.ForeignKey(
+        GatewayTransaction,
+        on_delete=models.PROTECT,
+        related_name="settlement_items",
+    )
+    item_amount = MonetaryDecimalField(max_digits=12, decimal_places=2)
+    row_number = models.PositiveIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "bank_settlement_items"
+        ordering = ["settlement_id", "row_number", "id"]
+        indexes = [
+            models.Index(
+                fields=["settlement", "row_number"],
+                name="payments_bank_item_row_idx",
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["settlement", "gateway_transaction"],
+                name="payments_bank_item_unique_settle_gw",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(item_amount__gt=Decimal("0.00")),
+                name="payments_bank_item_pos_amount",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(row_number__gte=2),
+                name="payments_bank_item_valid_row_num",
+            ),
+        ]
+
+    def clean(self) -> None:
+        """Validate positive item_amount and 1-based CSV row_number (>= 2)."""
+        super().clean()
+        errors: dict[str, list[str]] = {}
+        try:
+            self.item_amount = validate_monetary_amount(
+                self.item_amount,
+                field_name="item_amount",
+                allow_zero=False,
+                allow_negative=False,
+            )
+        except DjangoValidationError as exc:
+            errors["item_amount"] = exc.messages
+
+        if self.row_number is None or self.row_number < 2:
+            errors["row_number"] = ["row_number must be an integer >= 2."]
+
+        if errors:
+            raise DjangoValidationError(errors)
+
+    def __str__(self) -> str:
+        return (
+            f"SettlementItem row={self.row_number} "
+            f"(settlement={self.settlement_id}, gw={self.gateway_transaction_id}, amount={self.item_amount})"
         )

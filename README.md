@@ -98,10 +98,12 @@ Copy-Item .env.example .env
 - `GET /api/imports/batches/` — Paginated shared import batch list (supports `?source_type=` and `?import_status=` filters).
 - `GET /api/imports/batches/<id>/` — View import batch metadata and uploader details.
 - `GET /api/imports/batches/<id>/results/` — View import counts, warnings, and reconciliation eligibility (`COMPLETED` and `successful_records >= 1`).
+- `POST /api/imports/bank-settlements/` — Upload and ingest a Bank Settlement CSV (`multipart/form-data` with `file`). Uses a two-tier atomic strategy (outer `select_for_update()` batch transaction + inner row validation savepoints) so invalid items do not create orphan headers and unexpected DB/`AuditLog` errors roll back cleanly.
+- `POST /api/imports/batches/<id>/mark-failed/` — **`ADMIN` Only:** Concurrency-safe recovery endpoint for stale `PROCESSING` batches (uses `SET LOCAL lock_timeout` + `select_for_update()`, rejects active locked batches with `HTTP 409`, enforces `>= 5` minute age safeguard, verifies zero linked transactions/settlements, and marks the batch `FAILED` with an `AuditLog` entry so the CSV can be retried).
 
 > **V1 Import & Financial Rules:** Supported currencies are `INR` and `USD` only; CSV files (UTF-8 / UTF-8-BOM) up to a maximum upload size of 10 MB are read and SHA-256 hashed incrementally in 64 KB chunks, with those chunks retained in memory for subsequent CSV processing (bounded in-memory processing, not fully streaming CSV parsing). Monetary amounts are validated with Python `Decimal` (up to 2 decimal places, rejecting `NaN`/`Infinity`). Duplicate `PROCESSING` or `COMPLETED` uploads for the same `(source_type, file_hash)` return `HTTP 409 Conflict`, while `FAILED` imports remain retryable.
 
-### Payment Transaction Management (`ADMIN` & `FINANCE`)
+### Payment Transaction & Bank Settlement Management (`ADMIN` & `FINANCE`)
 - `GET /api/payments/business-transactions/` — Paginated Business Transactions list (supports `?order_id=`, `?business_transaction_id=`, `?currency=`, `?payment_status=`, `?import_batch=`, `?date_from=`, `?date_to=`).
 - `POST /api/payments/business-transactions/` — Create an immutable Business Transaction (`HTTP 409 Conflict` on duplicate `order_id` or `business_transaction_id`).
 - `GET /api/payments/business-transactions/<id>/` — Retrieve a single Business Transaction.
@@ -109,8 +111,17 @@ Copy-Item .env.example .env
 - `POST /api/payments/gateway-transactions/` — Create an immutable Gateway Transaction (`HTTP 409 Conflict` on duplicate `order_id` or `gateway_transaction_id`).
 - `GET /api/payments/gateway-transactions/<id>/` — Retrieve a single Gateway Transaction.
 - `GET /api/payments/orders/?order_id=<id>` — Case-sensitive side-by-side lookup of Business and Gateway transactions for an order.
+- `GET /api/payments/settlements/` — Paginated Bank Settlement headers list (supports `?settlement_reference=`, `?currency=`, `?settlement_date=`, `?date_from=`, `?date_to=`, `?import_batch=`).
+- `GET /api/payments/settlements/<id>/` — Retrieve a single Bank Settlement with ordered settlement items and computed item sum.
+- `GET /api/payments/settlement-items/` — Paginated Bank Settlement items list (supports `?settlement_reference=`, `?gateway_transaction_id=`, `?currency=`, `?settlement_date=`, `?date_from=`, `?date_to=`, `?import_batch=`).
 
-> **V1 Payment Transaction Rules:** One Business Transaction and one Gateway Transaction per case-sensitive `order_id`; transaction IDs may differ; strictly immutable (`POST` & `GET` only); monetary JSON tokens parse directly to `Decimal` (`> 0.00`, max 2 meaningful decimal places; `10.500` normalizes to `10.50` while `10.555` is rejected without rounding). Note: raw SQL bypassing the Django ORM/services is not protected against PostgreSQL `NUMERIC(12,2)` rounding.
+> **V1 Payment & Settlement Rules:** One Business Transaction and one Gateway Transaction per case-sensitive `order_id`; strictly immutable (`POST`/`GET` only); monetary values validate exact `Decimal` precision (`> 0.00` for transactions, `gross_amount`, and `item_amount`; `>= 0.00` for `fee_amount` and `refund_amount`; signed for `adjustment_amount` and formula-derived `net_amount = gross_amount - fee_amount - refund_amount + adjustment_amount`). Cross-currency `BankSettlementItem` links, `item_amount != gateway_amount`, and `SUM(item_amount) != gross_amount` are preserved at import for Phase 6 reconciliation. Note: raw SQL bypassing the Django ORM/services is not protected against PostgreSQL `NUMERIC(12,2)` rounding.
+
+### Stale Batch Recovery Procedure (Admin Runbook)
+If a database outage interrupts an upload after `ImportBatch` starts in `PROCESSING` and prevents automatic `FAILED` cleanup:
+1. Inspect stuck batches via `GET /api/imports/batches/?import_status=PROCESSING`.
+2. Wait at least `STALE_IMPORT_AGE_MINUTES` (default `5` minutes) after `uploaded_at` so no live upload is in progress.
+3. Call `POST /api/imports/batches/<id>/mark-failed/` as an `ADMIN` user (optionally passing `{"reason": "..."}`). PostgreSQL acquires `FOR UPDATE` with a bounded lock timeout (`HTTP 409` if still locked/active), verifies zero linked financial records, marks the batch `FAILED`, and allows retrying the same CSV cleanly.
 
 ## Running Tests & Coverage
 

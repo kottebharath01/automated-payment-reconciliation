@@ -3,6 +3,9 @@
 from django.urls import path
 
 from apps.payments.views import (
+    BankSettlementDetailView,
+    BankSettlementItemListView,
+    BankSettlementListView,
     BusinessTransactionDetailView,
     BusinessTransactionListCreateView,
     GatewayTransactionDetailView,
@@ -35,5 +38,20 @@ urlpatterns = [
         "orders/",
         OrderTransactionLookupView.as_view(),
         name="payment-order-lookup",
+    ),
+    path(
+        "settlements/",
+        BankSettlementListView.as_view(),
+        name="bank-settlement-list",
+    ),
+    path(
+        "settlements/<int:pk>/",
+        BankSettlementDetailView.as_view(),
+        name="bank-settlement-detail",
+    ),
+    path(
+        "settlement-items/",
+        BankSettlementItemListView.as_view(),
+        name="bank-settlement-item-list",
     ),
 ]

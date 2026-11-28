@@ -1,10 +1,17 @@
 """Serializers for Business Transactions, Gateway Transactions, and Order Lookup."""
 
+from decimal import Decimal
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 
 from apps.imports.models import ImportBatch
-from apps.payments.models import BusinessTransaction, GatewayTransaction
+from apps.payments.models import (
+    BankSettlement,
+    BankSettlementItem,
+    BusinessTransaction,
+    GatewayTransaction,
+)
 from apps.payments.validators import (
     validate_import_batch_eligibility,
     validate_monetary_amount,
@@ -223,3 +230,136 @@ class OrderTransactionPairSerializer(serializers.Serializer):
     has_gateway_transaction = serializers.BooleanField(read_only=True)
     business_transaction = BusinessTransactionSerializer(read_only=True, allow_null=True)
     gateway_transaction = GatewayTransactionSerializer(read_only=True, allow_null=True)
+
+
+class BankSettlementNestedItemSerializer(serializers.ModelSerializer):
+    """Read-only settlement item serializer nested inside BankSettlementDetailSerializer."""
+
+    gateway_transaction_id = serializers.CharField(
+        source="gateway_transaction.gateway_transaction_id",
+        read_only=True,
+    )
+    gateway_currency = serializers.CharField(
+        source="gateway_transaction.currency",
+        read_only=True,
+    )
+    gateway_amount = MonetaryAmountField(
+        source="gateway_transaction.amount",
+        read_only=True,
+    )
+    gateway_payment_status = serializers.CharField(
+        source="gateway_transaction.payment_status",
+        read_only=True,
+    )
+    item_amount = MonetaryAmountField(read_only=True)
+
+    class Meta:
+        model = BankSettlementItem
+        fields = [
+            "id",
+            "row_number",
+            "gateway_transaction_id",
+            "gateway_currency",
+            "gateway_amount",
+            "gateway_payment_status",
+            "item_amount",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class BankSettlementItemSerializer(BankSettlementNestedItemSerializer):
+    """Read-only serializer for standalone listing of BankSettlementItem records."""
+
+    settlement_id = serializers.IntegerField(source="settlement.id", read_only=True)
+    settlement_reference = serializers.CharField(
+        source="settlement.settlement_reference",
+        read_only=True,
+    )
+    settlement_date = serializers.DateField(
+        source="settlement.settlement_date",
+        read_only=True,
+    )
+    settlement_currency = serializers.CharField(
+        source="settlement.currency",
+        read_only=True,
+    )
+    import_batch = ImportBatchRefSerializer(
+        source="settlement.import_batch",
+        read_only=True,
+    )
+    created_by = TransactionActorSerializer(
+        source="settlement.created_by",
+        read_only=True,
+    )
+
+    class Meta(BankSettlementNestedItemSerializer.Meta):
+        fields = [
+            "id",
+            "settlement_id",
+            "settlement_reference",
+            "settlement_date",
+            "settlement_currency",
+            "row_number",
+            "gateway_transaction_id",
+            "gateway_currency",
+            "gateway_amount",
+            "gateway_payment_status",
+            "item_amount",
+            "import_batch",
+            "created_by",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class BankSettlementSerializer(serializers.ModelSerializer):
+    """Read-only serializer for BankSettlement payout headers."""
+
+    gross_amount = MonetaryAmountField(read_only=True)
+    fee_amount = MonetaryAmountField(read_only=True)
+    refund_amount = MonetaryAmountField(read_only=True)
+    adjustment_amount = MonetaryAmountField(read_only=True)
+    net_amount = MonetaryAmountField(read_only=True)
+    item_count = serializers.IntegerField(read_only=True)
+    computed_items_total = serializers.SerializerMethodField()
+    import_batch = ImportBatchRefSerializer(read_only=True)
+    created_by = TransactionActorSerializer(read_only=True)
+
+    class Meta:
+        model = BankSettlement
+        fields = [
+            "id",
+            "settlement_reference",
+            "settlement_date",
+            "currency",
+            "gross_amount",
+            "fee_amount",
+            "refund_amount",
+            "adjustment_amount",
+            "net_amount",
+            "item_count",
+            "computed_items_total",
+            "import_batch",
+            "created_by",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+    def get_computed_items_total(self, obj: BankSettlement) -> str:
+        """Format annotated sum of item amounts cleanly as a 2-decimal string."""
+        total = getattr(obj, "computed_items_total", None)
+        if total is None:
+            total = Decimal("0.00")
+        return f"{total:.2f}"
+
+
+class BankSettlementDetailSerializer(BankSettlementSerializer):
+    """Read-only serializer for BankSettlement details including ordered settlement items."""
+
+    items = BankSettlementNestedItemSerializer(many=True, read_only=True)
+
+    class Meta(BankSettlementSerializer.Meta):
+        fields = BankSettlementSerializer.Meta.fields + ["items"]
+        read_only_fields = fields

@@ -23,8 +23,12 @@ class MonetaryDecimalField(models.DecimalField):
         name=None,
         max_digits: int = 12,
         decimal_places: int = 2,
+        allow_zero: bool = False,
+        allow_negative: bool = False,
         **kwargs,
     ) -> None:
+        self.allow_zero = allow_zero
+        self.allow_negative = allow_negative
         super().__init__(
             verbose_name=verbose_name,
             name=name,
@@ -33,13 +37,22 @@ class MonetaryDecimalField(models.DecimalField):
             **kwargs,
         )
 
+    def deconstruct(self):
+        """Preserve non-default allow_zero/allow_negative options without altering Phase 4 migrations."""
+        name, path, args, kwargs = super().deconstruct()
+        if self.allow_zero:
+            kwargs["allow_zero"] = True
+        if self.allow_negative:
+            kwargs["allow_negative"] = True
+        return name, path, args, kwargs
+
     def to_python(self, value) -> Decimal | None:
         """Normalize valid trailing-zero decimals and reject invalid precision or float."""
         if value is None:
             return None
         field_name = self.name or "amount"
         # Allow 0 and negative values here so ORM query lookups and CheckConstraint
-        # evaluations against 0.00 succeed; validate() enforces amount > 0.00.
+        # evaluations succeed; validate() enforces field-specific sign rules.
         return validate_monetary_amount(
             value,
             field_name=field_name,
@@ -48,13 +61,13 @@ class MonetaryDecimalField(models.DecimalField):
         )
 
     def validate(self, value, model_instance) -> None:
-        """Enforce positive amount (> 0.00) alongside base DecimalField checks."""
+        """Enforce field-configured sign rules alongside base DecimalField checks."""
         super().validate(value, model_instance)
         validate_monetary_amount(
             value,
             field_name=self.name or "amount",
-            allow_zero=False,
-            allow_negative=False,
+            allow_zero=self.allow_zero,
+            allow_negative=self.allow_negative,
         )
 
     def pre_save(self, model_instance, add):

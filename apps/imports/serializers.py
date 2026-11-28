@@ -50,3 +50,28 @@ class ImportBatchResultSummarySerializer(serializers.Serializer):
     is_eligible_for_reconciliation = serializers.BooleanField(read_only=True)
     warning = serializers.CharField(allow_null=True, read_only=True)
     message = serializers.CharField(read_only=True)
+
+
+class RowImportErrorSerializer(serializers.Serializer):
+    """Read-only row-level validation error reported in bank settlement upload responses."""
+
+    row = serializers.IntegerField(read_only=True)
+    error = serializers.CharField(read_only=True)
+
+
+class BankSettlementUploadResultSerializer(ImportBatchResultSummarySerializer):
+    """Read-only response serializer for bank settlement CSV uploads."""
+
+    settlements_created = serializers.IntegerField(read_only=True)
+    errors = RowImportErrorSerializer(many=True, read_only=True)
+
+
+class MarkImportBatchFailedSerializer(serializers.Serializer):
+    """Validate optional reason when an Admin marks a stale PROCESSING batch FAILED."""
+
+    reason = serializers.CharField(
+        max_length=500,
+        required=False,
+        allow_blank=True,
+        default="",
+    )

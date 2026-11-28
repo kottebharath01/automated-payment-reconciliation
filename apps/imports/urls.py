@@ -3,8 +3,10 @@
 from django.urls import path
 
 from apps.imports.views import (
+    BankSettlementUploadView,
     ImportBatchDetailView,
     ImportBatchListView,
+    ImportBatchMarkFailedView,
     ImportBatchResultsView,
 )
 
@@ -15,5 +17,15 @@ urlpatterns = [
         "batches/<int:pk>/results/",
         ImportBatchResultsView.as_view(),
         name="import-batch-results",
+    ),
+    path(
+        "batches/<int:pk>/mark-failed/",
+        ImportBatchMarkFailedView.as_view(),
+        name="import-batch-mark-failed",
+    ),
+    path(
+        "bank-settlements/",
+        BankSettlementUploadView.as_view(),
+        name="import-bank-settlements",
     ),
 ]

@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -18,8 +18,18 @@ from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.test import APITestCase
 
 from apps.imports.models import ImportBatch
-from apps.payments.admin import BusinessTransactionAdmin, GatewayTransactionAdmin
-from apps.payments.models import BusinessTransaction, GatewayTransaction
+from apps.payments.admin import (
+    BankSettlementAdmin,
+    BankSettlementItemAdmin,
+    BusinessTransactionAdmin,
+    GatewayTransactionAdmin,
+)
+from apps.payments.models import (
+    BankSettlement,
+    BankSettlementItem,
+    BusinessTransaction,
+    GatewayTransaction,
+)
 from apps.payments.services import (
     BUSINESS_UNIQUE_CONSTRAINTS,
     DuplicateTransactionError,
@@ -1311,3 +1321,359 @@ class PaymentApiAndIntegrationTests(APITestCase):
             }
             with self.assertRaises(DRFValidationError):
                 create_business_transaction(**svc_args)
+
+
+class BankSettlementModelAndOrmTests(TestCase):
+    """Verify BankSettlement & BankSettlementItem constraints, MonetaryDecimalField options, and Admin."""
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(
+            username="settle_model_user",
+            email="settle_model@example.com",
+            password="StrongPassword#2026",
+        )
+        self.bank_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="bank_model.csv",
+            file_hash=hashlib.sha256(b"bank-model").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        self.gw_txn = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-STL-1",
+            order_id="ORD-STL-1",
+            amount=Decimal("100.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 11, 28, 10, 0, tzinfo=timezone.utc),
+            created_by=self.user,
+        )
+
+    def _make_settlement(self, **overrides) -> BankSettlement:
+        defaults = {
+            "settlement_reference": "STL-REF-1",
+            "settlement_date": date(2026, 11, 28),
+            "currency": "INR",
+            "gross_amount": Decimal("100.00"),
+            "fee_amount": Decimal("5.00"),
+            "refund_amount": Decimal("0.00"),
+            "adjustment_amount": Decimal("0.00"),
+            "net_amount": Decimal("95.00"),
+            "import_batch": self.bank_batch,
+            "created_by": self.user,
+        }
+        defaults.update(overrides)
+        return BankSettlement(**defaults)
+
+    def test_monetary_decimal_field_deconstruct_and_settlement_sign_rules(self) -> None:
+        """MonetaryDecimalField preserves custom flags on deconstruct and keeps Phase 4 untouched."""
+        bus_field = BusinessTransaction._meta.get_field("amount")
+        _, _, _, bus_kwargs = bus_field.deconstruct()
+        self.assertNotIn("allow_zero", bus_kwargs)
+        self.assertNotIn("allow_negative", bus_kwargs)
+
+        fee_field = BankSettlement._meta.get_field("fee_amount")
+        _, _, _, fee_kwargs = fee_field.deconstruct()
+        self.assertTrue(fee_kwargs["allow_zero"])
+        self.assertNotIn("allow_negative", fee_kwargs)
+
+        adj_field = BankSettlement._meta.get_field("adjustment_amount")
+        _, _, _, adj_kwargs = adj_field.deconstruct()
+        self.assertTrue(adj_kwargs["allow_zero"])
+        self.assertTrue(adj_kwargs["allow_negative"])
+
+        # Accept 10.500 trailing zero and signed adjustment / zero & negative net_amount per formula
+        stl_neg_net = self._make_settlement(
+            settlement_reference="STL-NEG-NET",
+            gross_amount=Decimal("100.500"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("120.500"),
+            adjustment_amount=Decimal("-10.500"),
+            net_amount=Decimal("-30.500"),
+        )
+        stl_neg_net.full_clean()
+        stl_neg_net.save()
+        self.assertEqual(stl_neg_net.gross_amount, Decimal("100.50"))
+        self.assertEqual(stl_neg_net.net_amount, Decimal("-30.50"))
+
+        stl_zero_net = self._make_settlement(
+            settlement_reference="STL-ZERO-NET",
+            gross_amount=Decimal("10"),
+            fee_amount=Decimal("10.5"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.50"),
+            net_amount=Decimal("0.00"),
+        )
+        stl_zero_net.full_clean()
+        stl_zero_net.save()
+        self.assertEqual(stl_zero_net.net_amount, Decimal("0.00"))
+
+        # Query lookups with 0 and negative operands succeed
+        self.assertEqual(BankSettlement.objects.filter(fee_amount__gte=Decimal("0.00")).count(), 2)
+        self.assertEqual(BankSettlement.objects.filter(adjustment_amount__lt=Decimal("0.00")).count(), 1)
+
+    def test_settlement_precision_formula_sign_and_db_constraints(self) -> None:
+        """All 6 settlement monetary fields enforce precision, signs, and formula across ORM paths."""
+        # full_clean rejects 10.555, float, bool, negative fee/refund, non-positive gross, wrong net
+        for bad_kwargs in (
+            {"gross_amount": Decimal("10.555")},
+            {"fee_amount": Decimal("10.555")},
+            {"refund_amount": Decimal("10.555")},
+            {"adjustment_amount": Decimal("10.555")},
+            {"net_amount": Decimal("10.555")},
+            {"gross_amount": Decimal("0.00")},
+            {"fee_amount": Decimal("-0.01")},
+            {"refund_amount": Decimal("-1.00")},
+            {"net_amount": Decimal("99.00")},
+            {"fee_amount": 5.0},
+            {"adjustment_amount": True},
+        ):
+            stl = self._make_settlement(**bad_kwargs)
+            with self.assertRaises(DjangoValidationError):
+                stl.full_clean()
+
+        # objects.create() and QuerySet.update() reject 10.555 and enforce DB CheckConstraints
+        with self.assertRaises(DjangoValidationError):
+            with transaction.atomic():
+                BankSettlement.objects.create(
+                    settlement_reference="STL-ORM-555",
+                    settlement_date=date(2026, 11, 28),
+                    currency="INR",
+                    gross_amount=Decimal("10.555"),
+                    fee_amount=Decimal("0.00"),
+                    refund_amount=Decimal("0.00"),
+                    adjustment_amount=Decimal("0.00"),
+                    net_amount=Decimal("10.555"),
+                    import_batch=self.bank_batch,
+                    created_by=self.user,
+                )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                BankSettlement.objects.create(
+                    settlement_reference="STL-DB-FORMULA",
+                    settlement_date=date(2026, 11, 28),
+                    currency="INR",
+                    gross_amount=Decimal("100.00"),
+                    fee_amount=Decimal("5.00"),
+                    refund_amount=Decimal("0.00"),
+                    adjustment_amount=Decimal("0.00"),
+                    net_amount=Decimal("80.00"),
+                    import_batch=self.bank_batch,
+                    created_by=self.user,
+                )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                BankSettlement.objects.create(
+                    settlement_reference="STL-DB-NEGFEE",
+                    settlement_date=date(2026, 11, 28),
+                    currency="INR",
+                    gross_amount=Decimal("100.00"),
+                    fee_amount=Decimal("-1.00"),
+                    refund_amount=Decimal("0.00"),
+                    adjustment_amount=Decimal("0.00"),
+                    net_amount=Decimal("101.00"),
+                    import_batch=self.bank_batch,
+                    created_by=self.user,
+                )
+
+        # Valid settlement + item precision & UniqueConstraint + QuerySet.update()
+        stl_ok = self._make_settlement(settlement_reference="STL-ITEM-TEST")
+        stl_ok.full_clean()
+        stl_ok.save()
+
+        item = BankSettlementItem.objects.create(
+            settlement=stl_ok,
+            gateway_transaction=self.gw_txn,
+            item_amount=Decimal("10.500"),
+            row_number=2,
+        )
+        self.assertEqual(item.item_amount, Decimal("10.50"))
+        self.assertEqual(item.settlement.import_batch_id, self.bank_batch.id)
+        self.assertEqual(item.settlement.created_by_id, self.user.id)
+
+        with self.assertRaises(DjangoValidationError):
+            with transaction.atomic():
+                BankSettlementItem.objects.filter(pk=item.pk).update(item_amount=Decimal("10.555"))
+
+        BankSettlementItem.objects.filter(pk=item.pk).update(item_amount=Decimal("15.500"))
+        item.refresh_from_db()
+        self.assertEqual(item.item_amount, Decimal("15.50"))
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                BankSettlementItem.objects.create(
+                    settlement=stl_ok,
+                    gateway_transaction=self.gw_txn,
+                    item_amount=Decimal("20.00"),
+                    row_number=3,
+                )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                BankSettlementItem.objects.create(
+                    settlement=stl_ok,
+                    gateway_transaction=self.gw_txn,
+                    item_amount=Decimal("0.00"),
+                    row_number=4,
+                )
+
+        # Same GatewayTransaction allowed in a DIFFERENT BankSettlement
+        stl_other = self._make_settlement(settlement_reference="STL-OTHER")
+        stl_other.save()
+        item2 = BankSettlementItem.objects.create(
+            settlement=stl_other,
+            gateway_transaction=self.gw_txn,
+            item_amount=Decimal("30.00"),
+            row_number=2,
+        )
+        self.assertIn("STL-ITEM-TEST", str(stl_ok))
+        self.assertIn("row=2", str(item2))
+
+        with self.assertRaises(ProtectedError):
+            self.gw_txn.delete()
+        with self.assertRaises(ProtectedError):
+            stl_ok.delete()
+
+    def test_settlement_admins_are_strictly_read_only(self) -> None:
+        """BankSettlementAdmin and BankSettlementItemAdmin disable add, change, delete."""
+        admin_user = User.objects.create_superuser(
+            username="stl_admin_view",
+            email="stl_admin_view@example.com",
+            password="StrongPassword#2026",
+        )
+        factory = RequestFactory()
+        site = AdminSite()
+        for model_cls, admin_cls in (
+            (BankSettlement, BankSettlementAdmin),
+            (BankSettlementItem, BankSettlementItemAdmin),
+        ):
+            ma = admin_cls(model_cls, site)
+            req = factory.get("/admin/payments/")
+            req.user = admin_user
+            self.assertTrue(ma.has_view_permission(req))
+            self.assertFalse(ma.has_add_permission(req))
+            self.assertFalse(ma.has_change_permission(req))
+            self.assertFalse(ma.has_delete_permission(req))
+
+
+class BankSettlementReadApiTests(APITestCase):
+    """Verify GET settlement & settlement-item listing, details, filters, RBAC, and pagination."""
+
+    def setUp(self) -> None:
+        self.finance = User.objects.create_user(
+            username="stl_api_fin",
+            email="stl_api_fin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.fin_token = Token.objects.create(user=self.finance)
+        self.batch = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="stl_api.csv",
+            file_hash=hashlib.sha256(b"stl-api").hexdigest(),
+            total_records=2,
+            successful_records=2,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        self.gw1 = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-API-STL-1",
+            order_id="ORD-API-STL-1",
+            amount=Decimal("100.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc),
+            created_by=self.finance,
+        )
+        self.stl1 = BankSettlement.objects.create(
+            settlement_reference="STL-API-1",
+            settlement_date=date(2026, 11, 27),
+            currency="INR",
+            gross_amount=Decimal("200.00"),
+            fee_amount=Decimal("10.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("5.00"),
+            net_amount=Decimal("195.00"),
+            import_batch=self.batch,
+            created_by=self.finance,
+        )
+        self.stl2 = BankSettlement.objects.create(
+            settlement_reference="STL-API-2",
+            settlement_date=date(2026, 11, 28),
+            currency="USD",
+            gross_amount=Decimal("100.00"),
+            fee_amount=Decimal("2.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("98.00"),
+            import_batch=self.batch,
+            created_by=self.finance,
+        )
+        BankSettlementItem.objects.create(
+            settlement=self.stl1,
+            gateway_transaction=self.gw1,
+            item_amount=Decimal("190.00"),
+            row_number=2,
+        )
+
+    def test_settlement_list_detail_items_filters_rbac_and_errors(self) -> None:
+        """Verify RBAC, filters, invalid filter 400s, detail nested items, 405 immutability."""
+        list_url = reverse("bank-settlement-list")
+        items_url = reverse("bank-settlement-item-list")
+        detail_url = reverse("bank-settlement-detail", args=[self.stl1.id])
+
+        self.assertEqual(self.client.get(list_url).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(self.client.get(items_url).status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        self.assertEqual(self.client.post(list_url, {}).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertEqual(self.client.delete(detail_url).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        # Filters on settlements
+        res = self.client.get(
+            f"{list_url}?settlement_reference=STL-API-1&currency=INR"
+            f"&settlement_date=2026-11-27&date_from=2026-11-27&date_to=2026-11-28"
+            f"&import_batch={self.batch.id}"
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["count"], 1)
+        self.assertEqual(res.data["results"][0]["item_count"], 1)
+        self.assertEqual(res.data["results"][0]["computed_items_total"], "190.00")
+
+        # Detail endpoint includes ordered items & cross-currency gateway metadata
+        d_res = self.client.get(detail_url)
+        self.assertEqual(d_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(d_res.data["items"]), 1)
+        self.assertEqual(d_res.data["items"][0]["gateway_transaction_id"], "GW-API-STL-1")
+        self.assertEqual(d_res.data["items"][0]["gateway_currency"], "USD")
+        self.assertEqual(d_res.data["currency"], "INR")
+
+        # Settlement items filters + derived batch/creator
+        i_res = self.client.get(
+            f"{items_url}?settlement_reference=STL-API-1&gateway_transaction_id=GW-API-STL-1"
+            f"&currency=INR&settlement_date=2026-11-27&date_from=2026-11-27&date_to=2026-11-28"
+            f"&import_batch={self.batch.id}"
+        )
+        self.assertEqual(i_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(i_res.data["count"], 1)
+        self.assertEqual(i_res.data["results"][0]["import_batch"]["id"], self.batch.id)
+        self.assertEqual(i_res.data["results"][0]["created_by"]["username"], "stl_api_fin")
+
+        # Invalid filters -> 400
+        for bad_q in (
+            "?date_from=2026-11-29&date_to=2026-11-27",
+            "?settlement_date=28-11-2026",
+            "?currency=EUR",
+            "?import_batch=0",
+            "?settlement_reference=%20",
+        ):
+            self.assertEqual(self.client.get(f"{list_url}{bad_q}").status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(self.client.get(f"{items_url}{bad_q}").status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.assertEqual(
+            self.client.get(f"{items_url}?gateway_transaction_id=%20").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )

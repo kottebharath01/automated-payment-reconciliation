@@ -2,27 +2,34 @@
 
 import hashlib
 import io
-from datetime import date, datetime, timezone
+import threading
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
+import psycopg
 from django.conf import settings
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import Permission
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, OperationalError, connection, connections, transaction
 from django.db.models.deletion import ProtectedError
-from django.test import RequestFactory, TestCase, override_settings
+from django.test import RequestFactory, TestCase, TransactionTestCase, override_settings
 from django.urls import path, reverse
+from django.utils import timezone as dj_timezone
 from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.request import Request
 from rest_framework.response import Response
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 from rest_framework.views import APIView
 
 from apps.imports.admin import ImportBatchAdmin
 from apps.imports.models import ImportBatch
+from apps.imports.recovery_services import (
+    ImportBatchRecoveryConflictError,
+    _is_lock_not_available,
+)
 from apps.imports.services import (
     build_batch_result_summary,
     complete_import_batch,
@@ -38,6 +45,12 @@ from apps.imports.validators import (
     validate_decimal_amount,
     validate_payment_status,
     validate_settlement_date,
+)
+from apps.payments.models import (
+    BankSettlement,
+    BankSettlementItem,
+    BusinessTransaction,
+    GatewayTransaction,
 )
 from apps.users.models import AuditLog, User
 from apps.users.permissions import IsAdminOrFinanceRole
@@ -710,3 +723,688 @@ class ImportBatchAPITests(APITestCase):
         proc_summary = build_batch_result_summary(proc_batch)
         self.assertFalse(proc_summary["is_eligible_for_reconciliation"])
         self.assertIn("still processing", proc_summary["message"])
+
+
+class BankSettlementCsvImportTests(APITestCase):
+    """Verify Phase 5 Bank CSV ingestion, validation rules, partial imports, and rollback."""
+
+    CSV_HEADER = (
+        "settlement_reference,settlement_date,currency,gross_amount,fee_amount,"
+        "refund_amount,adjustment_amount,net_amount,gateway_transaction_id,item_amount"
+    )
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_superuser(
+            username="bank_admin",
+            email="bank_admin@example.com",
+            password="StrongPassword#2026",
+        )
+        self.finance = User.objects.create_user(
+            username="bank_fin",
+            email="bank_fin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.admin_token = Token.objects.create(user=self.admin)
+        self.fin_token = Token.objects.create(user=self.finance)
+        self.upload_url = reverse("import-bank-settlements")
+        self.aware_dt = datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc)
+
+        self.gw1 = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-BNK-1",
+            order_id="ORD-BNK-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+            created_by=self.finance,
+        )
+        self.gw2 = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-BNK-2",
+            order_id="ORD-BNK-2",
+            amount=Decimal("200.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+            created_by=self.finance,
+        )
+
+    def _upload_csv(self, csv_text: str, filename: str = "settlement.csv", token: Token | None = None):
+        if token is not None:
+            self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        uploaded = SimpleUploadedFile(filename, csv_text.encode("utf-8"), content_type="text/csv")
+        return self.client.post(self.upload_url, data={"file": uploaded}, format="multipart")
+
+    def test_valid_multi_item_cross_currency_and_discrepancies_allowed(self) -> None:
+        """Accepts multi-item settlement, 10.500, negative adjustment/net, cross-currency, sum mismatch."""
+        csv_body = "\n".join(
+            [
+                "\ufeff" + self.CSV_HEADER,
+                # Positive settlement with 2 items, differing item_amount & SUM != gross, and USD txn inside INR batch!
+                "STL-MULTI-1,2026-11-28,INR,500.500,10.50,20,5.00,475.00,GW-BNK-1,150.00",
+                "STL-MULTI-1,2026-11-28,INR,500.50,10.5,20.00,5,475.00,GW-BNK-2,300.00",
+                # Negative adjustment yielding negative net_amount
+                "STL-NEG-1,2026-11-27,USD,100.00,5.00,80.00,-25.00,-10.00,GW-BNK-2,100.00",
+            ]
+        )
+        res = self._upload_csv(csv_body, filename="valid_bom.csv", token=self.fin_token)
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        self.assertEqual(res.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(res.data["settlements_created"], 2)
+        self.assertEqual(res.data["successful_records"], 3)
+        self.assertEqual(res.data["failed_records"], 0)
+        self.assertTrue(res.data["is_eligible_for_reconciliation"])
+
+        stl_multi = BankSettlement.objects.get(settlement_reference="STL-MULTI-1")
+        self.assertEqual(stl_multi.gross_amount, Decimal("500.50"))
+        self.assertEqual(stl_multi.items.count(), 2)
+        self.assertEqual(BankSettlement.objects.get(settlement_reference="STL-NEG-1").net_amount, Decimal("-10.00"))
+        self.assertEqual(AuditLog.objects.filter(action="BANK_SETTLEMENT_CREATED").count(), 2)
+        self.assertEqual(AuditLog.objects.filter(action="BANK_SETTLEMENT_IMPORTED").count(), 1)
+
+        # Duplicate COMPLETED file upload -> 409 Conflict
+        dup_res = self._upload_csv(csv_body, filename="valid_bom.csv", token=self.fin_token)
+        self.assertEqual(dup_res.status_code, status.HTTP_409_CONFLICT)
+
+    def test_invalid_file_headers_empty_and_all_rows_failed_no_orphan_headers(self) -> None:
+        """Bad file/headers or all-rows-failed leaves 0 orphan headers and allows retry after FAILED."""
+        self.assertEqual(self.client.post(self.upload_url, {}).status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        self.assertEqual(self.client.post(self.upload_url, {}).status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Bad headers -> batch FAILED -> 400
+        bad_hdr_res = self._upload_csv("settlement_reference,currency\nSTL-1,INR\n", "bad_hdr.csv")
+        self.assertEqual(bad_hdr_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(ImportBatch.objects.filter(import_status=ImportBatch.ImportStatus.FAILED).count(), 1)
+
+        # Header-only CSV -> FAILED -> 400
+        hdr_only = self._upload_csv(self.CSV_HEADER + "\n", "hdr_only.csv")
+        self.assertEqual(hdr_only.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # All rows fail (unknown GW-FUTURE, 10.555, negative fee, bad formula, bad date, bad currency)
+        all_fail_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                "STL-RETRY,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-FUTURE,100.00",
+                "STL-BAD1,2026-11-28,INR,10.555,0.00,0.00,0.00,10.555,GW-BNK-1,10.00",
+                "STL-BAD2,2026-11-28,INR,100.00,-1.00,0.00,0.00,101.00,GW-BNK-1,100.00",
+                "STL-BAD3,2026-11-28,INR,100.00,5.00,0.00,0.00,90.00,GW-BNK-1,100.00",
+                "STL-BAD4,28-11-2026,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+                "STL-BAD5,2026-11-28,EUR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+            ]
+        )
+        fail_res = self._upload_csv(all_fail_csv, "will_retry.csv")
+        self.assertEqual(fail_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(fail_res.data["import_status"], ImportBatch.ImportStatus.FAILED)
+        self.assertEqual(fail_res.data["successful_records"], 0)
+        self.assertEqual(fail_res.data["failed_records"], 6)
+        self.assertEqual(BankSettlement.objects.count(), 0)
+        self.assertEqual(BankSettlementItem.objects.count(), 0)
+
+        # Retry exact same CSV after adding GW-FUTURE (Row 1 succeeds -> partial import 201!)
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-FUTURE",
+            order_id="ORD-FUTURE",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+            created_by=self.finance,
+        )
+        retry_res = self._upload_csv(all_fail_csv, "will_retry.csv")
+        self.assertEqual(retry_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(retry_res.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(retry_res.data["successful_records"], 1)
+        self.assertEqual(retry_res.data["failed_records"], 5)
+        self.assertTrue(retry_res.data["is_eligible_for_reconciliation"])
+
+    def test_partial_import_preserves_header_and_blocks_header_mismatch_or_overwrite(self) -> None:
+        """Unknown item before/after valid sibling keeps valid header; mismatched/duplicate/20+ errors fail cleanly."""
+        # First item unknown GW, second item valid -> header preserved + valid item kept!
+        csv_partial = "\n".join(
+            [
+                self.CSV_HEADER,
+                "STL-PART-1,2026-11-28,INR,300.00,5.00,0.00,0.00,295.00,GW-UNKNOWN,100.00",
+                "STL-PART-1,2026-11-28,INR,300.00,5.00,0.00,0.00,295.00,GW-BNK-1,100.00",
+                # Inconsistent header gross_amount for same STL-PART-1 -> row fails
+                "STL-PART-1,2026-11-28,INR,999.00,5.00,0.00,0.00,994.00,GW-BNK-2,200.00",
+                # Duplicate (STL-PART-1, GW-BNK-1) -> row fails
+                "STL-PART-1,2026-11-28,INR,300.00,5.00,0.00,0.00,295.00,GW-BNK-1,100.00",
+                # Empty row and bad column count row -> row fails cleanly
+                ",,,,,,,,,",
+                "STL-PART-1,2026-11-28,INR",
+            ]
+        )
+        res = self._upload_csv(csv_partial, "partial.csv", token=self.fin_token)
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data["successful_records"], 1)
+        self.assertEqual(res.data["failed_records"], 5)
+        self.assertEqual(BankSettlement.objects.get(settlement_reference="STL-PART-1").items.count(), 1)
+
+        # Separate CSV attempting to overwrite existing STL-PART-1 -> fails row, keeps batch 1 history
+        overwrite_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                "STL-PART-1,2026-11-28,INR,300.00,5.00,0.00,0.00,295.00,GW-BNK-2,100.00",
+            ]
+        )
+        ov_res = self._upload_csv(overwrite_csv, "overwrite.csv", token=self.fin_token)
+        self.assertEqual(ov_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(BankSettlement.objects.get(settlement_reference="STL-PART-1").items.count(), 1)
+
+        # Error list capped at settings.MAX_IMPORT_ERROR_DETAILS (20)
+        many_rows = [self.CSV_HEADER, "STL-CAP,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00"]
+        for idx in range(25):
+            many_rows.append(
+                f"STL-CAP,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-MISS-{idx},10.00"
+            )
+        cap_res = self._upload_csv("\n".join(many_rows), "cap_errors.csv", token=self.fin_token)
+        self.assertEqual(cap_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(cap_res.data["failed_records"], 25)
+        self.assertEqual(len(cap_res.data["errors"]), settings.MAX_IMPORT_ERROR_DETAILS)
+
+    def test_unexpected_db_or_audit_failure_rolls_back_entire_batch_and_marks_failed(self) -> None:
+        """Row 4 unexpected DatabaseError or AuditLog failure rolls back Rows 1-2 and marks FAILED."""
+        csv_two_rows = "\n".join(
+            [
+                self.CSV_HEADER,
+                "STL-RB-1,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+                "STL-RB-2,2026-11-28,USD,200.00,0.00,0.00,0.00,200.00,GW-BNK-2,200.00",
+            ]
+        )
+
+        # Simulate unexpected DatabaseError after Row 1 created settlement & item
+        original_create = BankSettlementItem.save
+        call_counter = {"count": 0}
+
+        def _fail_second_item_save(item_self, *args, **kwargs):
+            call_counter["count"] += 1
+            if call_counter["count"] == 2:
+                raise DatabaseError("simulated unexpected PostgreSQL crash on row 2")
+            return original_create(item_self, *args, **kwargs)
+
+        with patch.object(BankSettlementItem, "save", _fail_second_item_save):
+            with self.assertRaises(DatabaseError):
+                self._upload_csv(csv_two_rows, "crash_midway.csv", token=self.fin_token)
+
+        self.assertEqual(BankSettlement.objects.count(), 0)
+        self.assertEqual(BankSettlementItem.objects.count(), 0)
+        self.assertEqual(AuditLog.objects.filter(action="BANK_SETTLEMENT_CREATED").count(), 0)
+        failed_batch = ImportBatch.objects.get(file_name="crash_midway.csv")
+        self.assertEqual(failed_batch.import_status, ImportBatch.ImportStatus.FAILED)
+
+        # Retry exact same CSV after simulated crash resolves -> succeeds cleanly!
+        retry_ok = self._upload_csv(csv_two_rows, "crash_midway.csv", token=self.fin_token)
+        self.assertEqual(retry_ok.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(BankSettlement.objects.count(), 2)
+
+        # Failure inside BANK_SETTLEMENT_IMPORTED AuditLog rolls back entire new batch
+        csv_audit_fail = "\n".join(
+            [
+                self.CSV_HEADER,
+                "STL-AUD-FAIL,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+            ]
+        )
+        orig_audit = AuditLog.objects.create
+
+        def _fail_settlement_imported_audit(**kwargs):
+            if kwargs.get("action") == "BANK_SETTLEMENT_IMPORTED":
+                raise RuntimeError("simulated audit failure at batch end")
+            return orig_audit(**kwargs)
+
+        with patch("apps.users.audit_services.AuditLog.objects.create", side_effect=_fail_settlement_imported_audit):
+            with self.assertRaises(RuntimeError):
+                self._upload_csv(csv_audit_fail, "audit_end_fail.csv", token=self.fin_token)
+
+        self.assertFalse(BankSettlement.objects.filter(settlement_reference="STL-AUD-FAIL").exists())
+        self.assertEqual(
+            ImportBatch.objects.get(file_name="audit_end_fail.csv").import_status,
+            ImportBatch.ImportStatus.FAILED,
+        )
+
+
+class BankSettlementConcurrencyAndRecoveryTests(TransactionTestCase):
+    """Real PostgreSQL concurrency tests using separate connections for select_for_update() & 55P03."""
+
+    def setUp(self) -> None:
+        self.client = APIClient()
+        self.admin = User.objects.create_superuser(
+            username="rec_admin",
+            email="rec_admin@example.com",
+            password="StrongPassword#2026",
+        )
+        self.finance = User.objects.create_user(
+            username="rec_fin",
+            email="rec_fin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.admin_token = Token.objects.create(user=self.admin)
+        self.fin_token = Token.objects.create(user=self.finance)
+
+    @override_settings(IMPORT_LOCK_TIMEOUT_MS=200, STALE_IMPORT_AGE_MINUTES=5)
+    def test_real_postgres_lock_timeout_55p03_returns_409_and_unrelated_operational_error_propagates(self) -> None:
+        """Active FOR UPDATE lock on another connection causes SQLSTATE 55P03 -> 409; unrelated OperationalError propagates."""
+        locked_batch = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="locked_active.csv",
+            file_hash=hashlib.sha256(b"locked-active").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        ImportBatch.objects.filter(pk=locked_batch.pk).update(
+            uploaded_at=dj_timezone.now() - timedelta(minutes=10)
+        )
+
+        mark_failed_url = reverse("import-batch-mark-failed", args=[locked_batch.id])
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+
+        conn_params = connection.get_connection_params()
+        with psycopg.connect(**conn_params, autocommit=False) as lock_conn:
+            try:
+                with lock_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id FROM import_batches WHERE id = %s FOR UPDATE",
+                        [locked_batch.id],
+                    )
+                    self.assertIsNotNone(cur.fetchone())
+
+                # While lock_conn holds FOR UPDATE, recovery waits <=200ms and hits SQLSTATE 55P03 -> 409
+                res = self.client.post(mark_failed_url, data={"reason": "Stale check"}, format="json")
+                self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+
+                locked_batch.refresh_from_db()
+                self.assertEqual(locked_batch.import_status, ImportBatch.ImportStatus.PROCESSING)
+
+                # Simulate the active import completing before releasing its lock
+                with lock_conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE import_batches SET import_status = 'COMPLETED', total_records = 1, successful_records = 1 WHERE id = %s",
+                        [locked_batch.id],
+                    )
+                lock_conn.commit()
+            finally:
+                lock_conn.rollback()
+
+        # Now unlocked, recovery sees COMPLETED and rejects -> 409
+        after_res = self.client.post(mark_failed_url, data={}, format="json")
+        self.assertEqual(after_res.status_code, status.HTTP_409_CONFLICT)
+
+        # Unrelated OperationalError (not SQLSTATE 55P03) must propagate unchanged
+        self.assertFalse(_is_lock_not_available(OperationalError("plain error without cause")))
+        unrelated_op_err = OperationalError("connection dropped")
+        unrelated_op_err.__cause__ = Exception("generic error")
+        self.assertFalse(_is_lock_not_available(unrelated_op_err))
+
+        with patch(
+            "apps.imports.recovery_services.ImportBatch.objects.select_for_update",
+            side_effect=unrelated_op_err,
+        ):
+            with self.assertRaises(OperationalError):
+                self.client.post(mark_failed_url, data={}, format="json")
+
+    @override_settings(IMPORT_LOCK_TIMEOUT_MS=500, STALE_IMPORT_AGE_MINUTES=5)
+    def test_stale_batch_recovery_rbac_age_linked_records_idempotency_and_retry(self) -> None:
+        """Verify IsAdminRole RBAC, 5m age safeguard, zero-linked-records check, 409 repeat, and retry."""
+        stale_hash = hashlib.sha256(b"stale-retry-file").hexdigest()
+        stale_batch = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="stale.csv",
+            file_hash=stale_hash,
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        url = reverse("import-batch-mark-failed", args=[stale_batch.id])
+
+        # FINANCE forbidden -> 403; unauthenticated -> 401; missing -> 404
+        self.assertEqual(self.client.post(url, {}, format="json").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        self.assertEqual(self.client.post(url, {}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+        self.assertEqual(
+            self.client.post(reverse("import-batch-mark-failed", args=[999999]), {}, format="json").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Fresh PROCESSING batch (< 5 minutes) -> 400
+        self.assertEqual(self.client.post(url, {}, format="json").status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Age batch >= 5 minutes; block if linked BankSettlement exists -> 409
+        ImportBatch.objects.filter(pk=stale_batch.id).update(
+            uploaded_at=dj_timezone.now() - timedelta(minutes=6)
+        )
+        linked_stl = BankSettlement.objects.create(
+            settlement_reference="STL-LINKED",
+            settlement_date=date(2026, 11, 28),
+            currency="INR",
+            gross_amount=Decimal("50.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("50.00"),
+            import_batch=stale_batch,
+            created_by=self.finance,
+        )
+        self.assertEqual(self.client.post(url, {}, format="json").status_code, status.HTTP_409_CONFLICT)
+
+        # Clean empty stale PROCESSING batch -> ADMIN recovers -> 200; repeat -> 409; retry succeeds -> 201
+        linked_stl.delete()
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-REC-1",
+            order_id="ORD-REC-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc),
+            created_by=self.finance,
+        )
+        csv_text = (
+            "settlement_reference,settlement_date,currency,gross_amount,fee_amount,"
+            "refund_amount,adjustment_amount,net_amount,gateway_transaction_id,item_amount\n"
+            "STL-RECOVERED,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-REC-1,100.00\n"
+        )
+        csv_hash = hashlib.sha256(csv_text.encode("utf-8")).hexdigest()
+        stuck_upload = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="recover_retry.csv",
+            file_hash=csv_hash,
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        ImportBatch.objects.filter(pk=stuck_upload.id).update(
+            uploaded_at=dj_timezone.now() - timedelta(minutes=10)
+        )
+
+        # Before recovery: same CSV upload gets 409
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        uploaded = SimpleUploadedFile("recover_retry.csv", csv_text.encode("utf-8"), content_type="text/csv")
+        self.assertEqual(
+            self.client.post(reverse("import-bank-settlements"), data={"file": uploaded}, format="multipart").status_code,
+            status.HTTP_409_CONFLICT,
+        )
+
+        # Admin recovers stale batch -> 200; repeat -> 409
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+        rec_url = reverse("import-batch-mark-failed", args=[stuck_upload.id])
+        rec_res = self.client.post(rec_url, {"reason": "DB outage cleanup"}, format="json")
+        self.assertEqual(rec_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(rec_res.data["import_status"], ImportBatch.ImportStatus.FAILED)
+        self.assertEqual(self.client.post(rec_url, {}, format="json").status_code, status.HTTP_409_CONFLICT)
+
+        # Retry exact same CSV -> 201 Created!
+        uploaded_retry = SimpleUploadedFile("recover_retry.csv", csv_text.encode("utf-8"), content_type="text/csv")
+        retry_res = self.client.post(
+            reverse("import-bank-settlements"),
+            data={"file": uploaded_retry},
+            format="multipart",
+        )
+        self.assertEqual(retry_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(BankSettlement.objects.filter(settlement_reference="STL-RECOVERED").count(), 1)
+
+    @override_settings(IMPORT_LOCK_TIMEOUT_MS=2000, STALE_IMPORT_AGE_MINUTES=5)
+    def test_paused_import_resuming_after_admin_mark_failed_aborts_with_409_and_zero_writes(self) -> None:
+        """If Admin recovers batch BEFORE import acquires select_for_update(), import aborts with 409."""
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-RACE-ABORT",
+            order_id="ORD-RACE-ABORT",
+            amount=Decimal("150.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc),
+            created_by=self.finance,
+        )
+        valid_csv = (
+            "settlement_reference,settlement_date,currency,gross_amount,fee_amount,"
+            "refund_amount,adjustment_amount,net_amount,gateway_transaction_id,item_amount\n"
+            "STL-SHOULD-NOT-EXIST,2026-11-28,INR,150.00,0.00,0.00,0.00,150.00,GW-RACE-ABORT,150.00\n"
+        )
+        csv_hash = hashlib.sha256(valid_csv.encode("utf-8")).hexdigest()
+
+        original_select_for_update = ImportBatch.objects.select_for_update
+        admin_recovery_reason = "Admin recovered stale paused import"
+        hook_state = {"triggered": False, "recovery_status": None, "thread_error": None}
+
+        def _recover_on_separate_connection(target_hash: str) -> None:
+            try:
+                batch_obj = ImportBatch.objects.get(
+                    source_type=ImportBatch.SourceType.BANK,
+                    file_hash=target_hash,
+                    import_status=ImportBatch.ImportStatus.PROCESSING,
+                )
+                ImportBatch.objects.filter(pk=batch_obj.pk).update(
+                    uploaded_at=dj_timezone.now() - timedelta(minutes=10)
+                )
+                admin_client = APIClient()
+                admin_client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+                rec_res = admin_client.post(
+                    reverse("import-batch-mark-failed", args=[batch_obj.id]),
+                    {"reason": admin_recovery_reason},
+                    format="json",
+                )
+                hook_state["recovery_status"] = rec_res.status_code
+            except Exception as exc:  # pragma: no cover - surfaced by test assertions below
+                hook_state["thread_error"] = exc
+            finally:
+                connections.close_all()
+
+        def _paused_select_for_update(*args, **kwargs):
+            # Trigger Admin recovery in a separate DB-connection thread right when the import
+            # request is about to acquire FOR UPDATE (without intercepting the recovery thread itself).
+            if not hook_state["triggered"]:
+                hook_state["triggered"] = True
+                worker = threading.Thread(
+                    target=_recover_on_separate_connection,
+                    args=(csv_hash,),
+                )
+                worker.start()
+                worker.join(timeout=10)
+            return original_select_for_update(*args, **kwargs)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        uploaded = SimpleUploadedFile("paused_race.csv", valid_csv.encode("utf-8"), content_type="text/csv")
+
+        with patch(
+            "apps.payments.settlement_services.ImportBatch.objects.select_for_update",
+            side_effect=_paused_select_for_update,
+        ):
+            res = self.client.post(
+                reverse("import-bank-settlements"),
+                data={"file": uploaded},
+                format="multipart",
+            )
+
+        self.assertIsNone(hook_state["thread_error"])
+        self.assertEqual(hook_state["recovery_status"], status.HTTP_200_OK)
+        self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+
+        batch = ImportBatch.objects.get(file_name="paused_race.csv")
+        self.assertEqual(batch.import_status, ImportBatch.ImportStatus.FAILED)
+        self.assertEqual(BankSettlement.objects.filter(import_batch=batch).count(), 0)
+        self.assertEqual(BankSettlementItem.objects.filter(settlement__import_batch=batch).count(), 0)
+        self.assertEqual(AuditLog.objects.filter(action="BANK_SETTLEMENT_CREATED").count(), 0)
+        self.assertEqual(AuditLog.objects.filter(action="BANK_SETTLEMENT_IMPORTED").count(), 0)
+
+        failed_logs = AuditLog.objects.filter(action="IMPORT_FAILED", entity_id=str(batch.id))
+        self.assertEqual(failed_logs.count(), 1)
+        self.assertIn(admin_recovery_reason, failed_logs.first().metadata["reason"])
+
+        # Also verify the CSV structural-failure path aborts cleanly with 409 without duplicate logs
+        bad_hdr_csv = "settlement_reference,currency\nSTL-BAD,INR\n"
+        bad_hash = hashlib.sha256(bad_hdr_csv.encode("utf-8")).hexdigest()
+        hdr_hook = {"triggered": False, "recovery_status": None, "thread_error": None}
+
+        def _recover_bad_hdr_thread() -> None:
+            try:
+                batch_obj = ImportBatch.objects.get(
+                    source_type=ImportBatch.SourceType.BANK,
+                    file_hash=bad_hash,
+                    import_status=ImportBatch.ImportStatus.PROCESSING,
+                )
+                ImportBatch.objects.filter(pk=batch_obj.pk).update(
+                    uploaded_at=dj_timezone.now() - timedelta(minutes=10)
+                )
+                admin_client = APIClient()
+                admin_client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+                rec_res = admin_client.post(
+                    reverse("import-batch-mark-failed", args=[batch_obj.id]),
+                    {"reason": "Admin recovered structural paused batch"},
+                    format="json",
+                )
+                hdr_hook["recovery_status"] = rec_res.status_code
+            except Exception as exc:  # pragma: no cover
+                hdr_hook["thread_error"] = exc
+            finally:
+                connections.close_all()
+
+        def _paused_hdr_select_for_update(*args, **kwargs):
+            if not hdr_hook["triggered"]:
+                hdr_hook["triggered"] = True
+                worker = threading.Thread(target=_recover_bad_hdr_thread)
+                worker.start()
+                worker.join(timeout=10)
+            return original_select_for_update(*args, **kwargs)
+
+        uploaded_bad = SimpleUploadedFile("paused_bad_hdr.csv", bad_hdr_csv.encode("utf-8"), content_type="text/csv")
+        with patch(
+            "apps.payments.settlement_services.ImportBatch.objects.select_for_update",
+            side_effect=_paused_hdr_select_for_update,
+        ):
+            hdr_res = self.client.post(
+                reverse("import-bank-settlements"),
+                data={"file": uploaded_bad},
+                format="multipart",
+            )
+
+        self.assertIsNone(hdr_hook["thread_error"])
+        self.assertEqual(hdr_hook["recovery_status"], status.HTTP_200_OK)
+        self.assertEqual(hdr_res.status_code, status.HTTP_409_CONFLICT)
+
+        hdr_batch = ImportBatch.objects.get(file_name="paused_bad_hdr.csv")
+        self.assertEqual(hdr_batch.import_status, ImportBatch.ImportStatus.FAILED)
+        hdr_failed_logs = AuditLog.objects.filter(action="IMPORT_FAILED", entity_id=str(hdr_batch.id))
+        self.assertEqual(hdr_failed_logs.count(), 1)
+        self.assertIn("Admin recovered structural paused batch", hdr_failed_logs.first().metadata["reason"])
+
+    @override_settings(IMPORT_LOCK_TIMEOUT_MS=2000, STALE_IMPORT_AGE_MINUTES=5)
+    def test_admin_recovery_between_rollback_and_fallback_lock_preserves_recovery_and_reraises_db_error(
+        self,
+    ) -> None:
+        """
+        If an unexpected DatabaseError rolls back the outer txn and an Admin marks the batch FAILED
+        before the fallback handler acquires select_for_update(), fallback must not overwrite it.
+        """
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-FB-1",
+            order_id="ORD-FB-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc),
+            created_by=self.finance,
+        )
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-FB-2",
+            order_id="ORD-FB-2",
+            amount=Decimal("200.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 11, 28, 9, 5, tzinfo=timezone.utc),
+            created_by=self.finance,
+        )
+        csv_two_rows = (
+            "settlement_reference,settlement_date,currency,gross_amount,fee_amount,"
+            "refund_amount,adjustment_amount,net_amount,gateway_transaction_id,item_amount\n"
+            "STL-FB-1,2026-11-28,INR,300.00,0.00,0.00,0.00,300.00,GW-FB-1,100.00\n"
+            "STL-FB-1,2026-11-28,INR,300.00,0.00,0.00,0.00,300.00,GW-FB-2,200.00\n"
+        )
+        csv_hash = hashlib.sha256(csv_two_rows.encode("utf-8")).hexdigest()
+        admin_reason = "Admin recovered batch during rollback window"
+
+        original_item_save = BankSettlementItem.save
+        original_select_for_update = ImportBatch.objects.select_for_update
+        state = {
+            "item_saves": 0,
+            "lock_calls": 0,
+            "recovery_status": None,
+            "thread_error": None,
+        }
+
+        def _fail_second_item_save(item_self, *args, **kwargs):
+            state["item_saves"] += 1
+            if state["item_saves"] == 2:
+                raise DatabaseError("simulated unexpected PostgreSQL error after row 1")
+            return original_item_save(item_self, *args, **kwargs)
+
+        def _admin_recover_between_rollback_and_fallback() -> None:
+            try:
+                target = ImportBatch.objects.get(
+                    source_type=ImportBatch.SourceType.BANK,
+                    file_hash=csv_hash,
+                    import_status=ImportBatch.ImportStatus.PROCESSING,
+                )
+                ImportBatch.objects.filter(pk=target.pk).update(
+                    uploaded_at=dj_timezone.now() - timedelta(minutes=10)
+                )
+                admin_client = APIClient()
+                admin_client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+                rec_res = admin_client.post(
+                    reverse("import-batch-mark-failed", args=[target.id]),
+                    {"reason": admin_reason},
+                    format="json",
+                )
+                state["recovery_status"] = rec_res.status_code
+            except Exception as exc:  # pragma: no cover
+                state["thread_error"] = exc
+            finally:
+                connections.close_all()
+
+        def _intercept_fallback_select_for_update(*args, **kwargs):
+            if threading.current_thread() is threading.main_thread():
+                state["lock_calls"] += 1
+                # Call #1 acquires outer batch lock; Call #2 is inside except Exception fallback after rollback.
+                if state["lock_calls"] == 2:
+                    worker = threading.Thread(target=_admin_recover_between_rollback_and_fallback)
+                    worker.start()
+                    worker.join(timeout=10)
+            return original_select_for_update(*args, **kwargs)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        uploaded = SimpleUploadedFile("fallback_race.csv", csv_two_rows.encode("utf-8"), content_type="text/csv")
+
+        with (
+            patch.object(BankSettlementItem, "save", _fail_second_item_save),
+            patch(
+                "apps.payments.settlement_services.ImportBatch.objects.select_for_update",
+                side_effect=_intercept_fallback_select_for_update,
+            ),
+        ):
+            with self.assertRaisesMessage(
+                DatabaseError,
+                "simulated unexpected PostgreSQL error after row 1",
+            ):
+                self.client.post(
+                    reverse("import-bank-settlements"),
+                    data={"file": uploaded},
+                    format="multipart",
+                )
+
+        self.assertIsNone(state["thread_error"])
+        self.assertEqual(state["recovery_status"], status.HTTP_200_OK)
+        self.assertEqual(state["lock_calls"], 2)
+
+        batch = ImportBatch.objects.get(file_name="fallback_race.csv")
+        self.assertEqual(batch.import_status, ImportBatch.ImportStatus.FAILED)
+        self.assertEqual(batch.total_records, 0)
+        self.assertEqual(batch.successful_records, 0)
+        self.assertEqual(batch.failed_records, 0)
+
+        self.assertEqual(BankSettlement.objects.filter(import_batch=batch).count(), 0)
+        self.assertEqual(BankSettlementItem.objects.filter(settlement__import_batch=batch).count(), 0)
+        self.assertEqual(AuditLog.objects.filter(action="BANK_SETTLEMENT_CREATED").count(), 0)
+        self.assertEqual(AuditLog.objects.filter(action="BANK_SETTLEMENT_IMPORTED").count(), 0)
+
+        failed_logs = AuditLog.objects.filter(action="IMPORT_FAILED", entity_id=str(batch.id))
+        self.assertEqual(failed_logs.count(), 1)
+        self.assertIn(admin_reason, failed_logs.first().metadata["reason"])
