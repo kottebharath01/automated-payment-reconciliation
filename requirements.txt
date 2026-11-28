@@ -1,0 +1,5 @@
+Django==5.2.19
+djangorestframework==3.18.3
+psycopg[binary]==3.3.9
+python-dotenv==1.2.4
+coverage==7.17.5
