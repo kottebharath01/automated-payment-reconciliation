@@ -33,6 +33,7 @@ class ProjectConfigurationTests(SimpleTestCase):
         db_config = settings.DATABASES["default"]
         self.assertEqual(db_config["ENGINE"], "django.db.backends.postgresql")
         self.assertEqual(settings.DEFAULT_AUTO_FIELD, "django.db.models.BigAutoField")
+        self.assertEqual(settings.AUTH_USER_MODEL, "users.User")
 
     def test_timezone_is_enabled(self) -> None:
         """Timezone-aware datetimes must be enforced globally."""

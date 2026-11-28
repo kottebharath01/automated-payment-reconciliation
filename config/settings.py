@@ -62,7 +62,7 @@ INSTALLED_APPS = [
 ]
 
 # Custom User Model: Activated in Phase 2 BEFORE the first database migration.
-# AUTH_USER_MODEL = "users.User"
+AUTH_USER_MODEL = "users.User"
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",

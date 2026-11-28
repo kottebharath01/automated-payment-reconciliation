@@ -71,11 +71,28 @@ Copy-Item .env.example .env
 .\.venv\Scripts\python.exe manage.py check --database default
 ```
 
-5. Migrations and superuser creation will be added starting in **Phase 2** (once the custom `users.User` model is created and `AUTH_USER_MODEL = "users.User"` is enabled).
+5. Apply database migrations and create an initial `ADMIN` superuser:
 
-## Health Check Endpoint
+```powershell
+.\.venv\Scripts\python.exe manage.py migrate
+.\.venv\Scripts\python.exe manage.py createsuperuser
+```
 
-- `GET /api/health/` — Returns `{"status": "ok", "service": "payment_reconciliation", "version": "v1"}`.
+## Implemented API Endpoints
+
+### Health & Authentication
+- `GET /api/health/` — Service health check.
+- `POST /api/auth/login/` — Obtain DRF authentication token (`username`, `password`).
+- `POST /api/auth/logout/` — Revoke active authentication token.
+- `GET /api/auth/me/` — Current authenticated user profile and role.
+
+### User Management (`ADMIN` Only)
+- `GET /api/users/` — Paginated user list (supports `?role=` and `?is_active=` filters).
+- `POST /api/users/` — Create a `FINANCE` user.
+- `GET /api/users/<id>/` — Retrieve user details.
+- `PATCH /api/users/<id>/` — Update `email`, `first_name`, or `last_name`.
+- `POST /api/users/<id>/activate/` — Activate a user account.
+- `POST /api/users/<id>/deactivate/` — Deactivate a user account and revoke its token.
 
 ## Running Tests & Coverage
 
