@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from apps.imports.models import ImportBatch
 from apps.imports.validators import (
+    MAX_MONETARY_AMOUNT,
     CsvValidationError,
     validate_aware_datetime,
     validate_currency,
@@ -54,6 +55,7 @@ def validate_monetary_amount(
     field_name: str = "amount",
     allow_zero: bool = False,
     allow_negative: bool = False,
+    max_amount: Decimal = MAX_MONETARY_AMOUNT,
 ) -> Decimal:
     """
     Validate a monetary value using Decimal without silent rounding.
@@ -78,6 +80,7 @@ def validate_monetary_amount(
             field_name=field_name,
             allow_zero=allow_zero,
             allow_negative=allow_negative,
+            max_amount=max_amount,
         )
     except CsvValidationError as exc:
         raise DjangoValidationError(exc.message) from exc

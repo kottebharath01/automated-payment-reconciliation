@@ -171,12 +171,13 @@ def validate_decimal_amount(
     field_name: str,
     allow_zero: bool = False,
     allow_negative: bool = False,
+    max_amount: Decimal = MAX_MONETARY_AMOUNT,
 ) -> Decimal:
     """
     Validate a monetary string using Decimal without silent rounding.
 
-    Rejects NaN, Infinity, -Infinity, and values with more than 2 meaningful
-    decimal places.
+    Rejects NaN, Infinity, -Infinity, values exceeding `max_amount`, and values with
+    more than 2 meaningful decimal places.
     """
     cleaned = (raw_value or "").strip()
     if not cleaned:
@@ -201,9 +202,9 @@ def validate_decimal_amount(
         raise CsvValidationError(f"{field_name} must be greater than zero.")
     if not allow_negative and allow_zero and amount < Decimal("0"):
         raise CsvValidationError(f"{field_name} cannot be negative.")
-    if abs(amount) > MAX_MONETARY_AMOUNT:
+    if abs(amount) > max_amount:
         raise CsvValidationError(
-            f"{field_name} '{cleaned}' exceeds the maximum allowed value ({MAX_MONETARY_AMOUNT})."
+            f"{field_name} '{cleaned}' exceeds the maximum allowed value ({max_amount})."
         )
 
     try:

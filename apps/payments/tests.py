@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from django.contrib.admin.sites import AdminSite
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, models as dj_models, transaction
 from django.db.models.deletion import ProtectedError
 from django.test import RequestFactory, TestCase
 from django.urls import reverse
@@ -29,6 +29,7 @@ from apps.payments.models import (
     BankSettlementItem,
     BusinessTransaction,
     GatewayTransaction,
+    ImmutableSourceRecordError,
 )
 from apps.payments.services import (
     BUSINESS_UNIQUE_CONSTRAINTS,
@@ -241,8 +242,8 @@ class PaymentModelAndOrmValidationTests(TestCase):
         gw.refresh_from_db()
         self.assertEqual(gw.amount, Decimal("10.50"))
 
-    def test_queryset_update_precision_and_no_auto_refresh(self) -> None:
-        """QuerySet.update() rejects 10.555, stores 10.500 as 10.50, and does not auto-refresh."""
+    def test_queryset_update_blocked_and_creation_precision_enforced(self) -> None:
+        """QuerySet.update() is rejected on source models while creation enforces precision & signs."""
         bus = BusinessTransaction.objects.create(
             business_transaction_id="BUS-UPD-1",
             order_id="ORD-UPD-1",
@@ -262,43 +263,90 @@ class PaymentModelAndOrmValidationTests(TestCase):
             created_by=self.user,
         )
 
-        # Reject 10.555, float, and bool without modifying DB
+        # QuerySet.update() must reject both valid and invalid values without altering DB
+        for candidate in (Decimal("10.500"), Decimal("10.555"), 10.5, True):
+            with self.assertRaises(ImmutableSourceRecordError):
+                BusinessTransaction.objects.filter(pk=bus.pk).update(amount=candidate)
+            with self.assertRaises(ImmutableSourceRecordError):
+                GatewayTransaction.objects.filter(pk=gw.pk).update(amount=candidate)
+
+        bus.refresh_from_db()
+        gw.refresh_from_db()
+        self.assertEqual(bus.amount, Decimal("25.00"))
+        self.assertEqual(gw.amount, Decimal("25.00"))
+
+        # Supported creation paths reject 10.555/float/bool, normalize 10.500 -> 10.50,
+        # and hit PostgreSQL CheckConstraint (IntegrityError) for 0.00 and -5.00.
         for bad in (Decimal("10.555"), 10.5, True):
             with self.assertRaises(DjangoValidationError):
                 with transaction.atomic():
-                    BusinessTransaction.objects.filter(pk=bus.pk).update(amount=bad)
+                    BusinessTransaction.objects.create(
+                        business_transaction_id="BUS-CRT-BAD",
+                        order_id="ORD-CRT-BAD",
+                        amount=bad,
+                        currency=BusinessTransaction.Currency.INR,
+                        payment_status=BusinessTransaction.PaymentStatus.SUCCESS,
+                        transaction_date=self.aware_dt,
+                        created_by=self.user,
+                    )
             with self.assertRaises(DjangoValidationError):
                 with transaction.atomic():
-                    GatewayTransaction.objects.filter(pk=gw.pk).update(amount=bad)
+                    GatewayTransaction.objects.create(
+                        gateway_transaction_id="GW-CRT-BAD",
+                        order_id="ORD-CRT-BAD",
+                        amount=bad,
+                        currency=GatewayTransaction.Currency.INR,
+                        payment_status=GatewayTransaction.PaymentStatus.SUCCESS,
+                        transaction_date=self.aware_dt,
+                        created_by=self.user,
+                    )
 
-        bus.refresh_from_db()
-        gw.refresh_from_db()
-        self.assertEqual(bus.amount, Decimal("25.00"))
-        self.assertEqual(gw.amount, Decimal("25.00"))
+        bus_norm = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-CRT-NORM",
+            order_id="ORD-CRT-NORM",
+            amount=Decimal("10.500"),
+            currency=BusinessTransaction.Currency.INR,
+            payment_status=BusinessTransaction.PaymentStatus.SUCCESS,
+            transaction_date=self.aware_dt,
+            created_by=self.user,
+        )
+        gw_norm = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-CRT-NORM",
+            order_id="ORD-CRT-NORM",
+            amount=Decimal("10.500"),
+            currency=GatewayTransaction.Currency.INR,
+            payment_status=GatewayTransaction.PaymentStatus.SUCCESS,
+            transaction_date=self.aware_dt,
+            created_by=self.user,
+        )
+        bus_norm.refresh_from_db()
+        gw_norm.refresh_from_db()
+        self.assertEqual(bus_norm.amount, Decimal("10.50"))
+        self.assertEqual(gw_norm.amount, Decimal("10.50"))
 
-        # Accept 10.500 -> stored as 10.50 in PostgreSQL; stale Python instance stays 25.00 until refresh
-        BusinessTransaction.objects.filter(pk=bus.pk).update(amount=Decimal("10.500"))
-        GatewayTransaction.objects.filter(pk=gw.pk).update(amount=Decimal("10.500"))
-        self.assertEqual(bus.amount, Decimal("25.00"))
-        self.assertEqual(gw.amount, Decimal("25.00"))
-        bus.refresh_from_db()
-        gw.refresh_from_db()
-        self.assertEqual(bus.amount, Decimal("10.50"))
-        self.assertEqual(gw.amount, Decimal("10.50"))
-
-        # QuerySet.update() with 0.00 or negative hits PostgreSQL CheckConstraint (IntegrityError)
         for non_pos in (Decimal("0.00"), Decimal("-5.00")):
             with self.assertRaises(IntegrityError):
                 with transaction.atomic():
-                    BusinessTransaction.objects.filter(pk=bus.pk).update(amount=non_pos)
+                    BusinessTransaction.objects.create(
+                        business_transaction_id="BUS-CRT-NONPOS",
+                        order_id="ORD-CRT-NONPOS",
+                        amount=non_pos,
+                        currency=BusinessTransaction.Currency.INR,
+                        payment_status=BusinessTransaction.PaymentStatus.SUCCESS,
+                        transaction_date=self.aware_dt,
+                        created_by=self.user,
+                    )
             with self.assertRaises(IntegrityError):
                 with transaction.atomic():
-                    GatewayTransaction.objects.filter(pk=gw.pk).update(amount=non_pos)
-
-        bus.refresh_from_db()
-        gw.refresh_from_db()
-        self.assertEqual(bus.amount, Decimal("10.50"))
-        self.assertEqual(gw.amount, Decimal("10.50"))
+                    GatewayTransaction.objects.create(
+                        gateway_transaction_id="GW-CRT-NONPOS",
+                        order_id="ORD-CRT-NONPOS",
+                        amount=non_pos,
+                        currency=GatewayTransaction.Currency.INR,
+                        payment_status=GatewayTransaction.PaymentStatus.SUCCESS,
+                        transaction_date=self.aware_dt,
+                        created_by=self.user,
+                    )
 
     def test_db_check_constraints_reject_zero_negative_and_invalid_values(self) -> None:
         """PostgreSQL CheckConstraints block 0, negative, bad currency/status, and empty IDs."""
@@ -1493,13 +1541,28 @@ class BankSettlementModelAndOrmTests(TestCase):
         self.assertEqual(item.settlement.import_batch_id, self.bank_batch.id)
         self.assertEqual(item.settlement.created_by_id, self.user.id)
 
+        # Creation path rejects 10.555 and QuerySet.update() is blocked by immutability
         with self.assertRaises(DjangoValidationError):
             with transaction.atomic():
-                BankSettlementItem.objects.filter(pk=item.pk).update(item_amount=Decimal("10.555"))
+                BankSettlementItem.objects.create(
+                    settlement=stl_ok,
+                    gateway_transaction=GatewayTransaction.objects.create(
+                        gateway_transaction_id="GW-ITEM-BAD-555",
+                        order_id="ORD-ITEM-BAD-555",
+                        amount=Decimal("20.00"),
+                        currency="INR",
+                        payment_status="SUCCESS",
+                        transaction_date=self.gw_txn.transaction_date,
+                        created_by=self.user,
+                    ),
+                    item_amount=Decimal("10.555"),
+                    row_number=3,
+                )
 
-        BankSettlementItem.objects.filter(pk=item.pk).update(item_amount=Decimal("15.500"))
+        with self.assertRaises(ImmutableSourceRecordError):
+            BankSettlementItem.objects.filter(pk=item.pk).update(item_amount=Decimal("15.500"))
         item.refresh_from_db()
-        self.assertEqual(item.item_amount, Decimal("15.50"))
+        self.assertEqual(item.item_amount, Decimal("10.50"))
 
         with self.assertRaises(IntegrityError):
             with transaction.atomic():
@@ -1510,14 +1573,23 @@ class BankSettlementModelAndOrmTests(TestCase):
                     row_number=3,
                 )
 
-        with self.assertRaises(IntegrityError):
-            with transaction.atomic():
-                BankSettlementItem.objects.create(
-                    settlement=stl_ok,
-                    gateway_transaction=self.gw_txn,
-                    item_amount=Decimal("0.00"),
-                    row_number=4,
-                )
+        for non_pos in (Decimal("0.00"), Decimal("-5.00")):
+            with self.assertRaises(IntegrityError):
+                with transaction.atomic():
+                    BankSettlementItem.objects.create(
+                        settlement=stl_ok,
+                        gateway_transaction=GatewayTransaction.objects.create(
+                            gateway_transaction_id=f"GW-ITEM-NP-{non_pos}",
+                            order_id=f"ORD-ITEM-NP-{non_pos}",
+                            amount=Decimal("20.00"),
+                            currency="INR",
+                            payment_status="SUCCESS",
+                            transaction_date=self.gw_txn.transaction_date,
+                            created_by=self.user,
+                        ),
+                        item_amount=non_pos,
+                        row_number=4,
+                    )
 
         # Same GatewayTransaction allowed in a DIFFERENT BankSettlement
         stl_other = self._make_settlement(settlement_reference="STL-OTHER")
@@ -1531,10 +1603,19 @@ class BankSettlementModelAndOrmTests(TestCase):
         self.assertIn("STL-ITEM-TEST", str(stl_ok))
         self.assertIn("row=2", str(item2))
 
-        with self.assertRaises(ProtectedError):
+        # Normal instance deletion is blocked by source immutability
+        with self.assertRaises(ImmutableSourceRecordError):
             self.gw_txn.delete()
-        with self.assertRaises(ProtectedError):
+        with self.assertRaises(ImmutableSourceRecordError):
             stl_ok.delete()
+        self.assertTrue(GatewayTransaction.objects.filter(pk=self.gw_txn.pk).exists())
+        self.assertTrue(BankSettlement.objects.filter(pk=stl_ok.pk).exists())
+
+        # Underlying Django foreign-key PROTECT collector behavior remains intact
+        with self.assertRaises(ProtectedError):
+            dj_models.Model.delete(self.gw_txn)
+        with self.assertRaises(ProtectedError):
+            dj_models.Model.delete(stl_ok)
 
     def test_settlement_admins_are_strictly_read_only(self) -> None:
         """BankSettlementAdmin and BankSettlementItemAdmin disable add, change, delete."""
@@ -1677,3 +1758,340 @@ class BankSettlementReadApiTests(APITestCase):
             self.client.get(f"{items_url}?gateway_transaction_id=%20").status_code,
             status.HTTP_400_BAD_REQUEST,
         )
+
+
+class SourceRecordImmutabilityTests(TestCase):
+    """Comprehensive ORM immutability tests across all four financial source models."""
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(
+            username="immut_user",
+            email="immut@example.com",
+            password="StrongPassword#2026",
+        )
+        self.aware_dt = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+        self.bus_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="immut_bus.csv",
+            file_hash=hashlib.sha256(b"immut-bus").hexdigest(),
+            total_records=2,
+            successful_records=2,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        self.gw_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="immut_gw.csv",
+            file_hash=hashlib.sha256(b"immut-gw").hexdigest(),
+            total_records=2,
+            successful_records=2,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        self.bank_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="immut_bank.csv",
+            file_hash=hashlib.sha256(b"immut-bank").hexdigest(),
+            total_records=2,
+            successful_records=2,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+
+    def _create_source_fixtures(self) -> dict:
+        """Create one initial persisted record for each of the four immutable models."""
+        bus = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-IMM-1",
+            order_id="ORD-IMM-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+            import_batch=self.bus_batch,
+            created_by=self.user,
+        )
+        gw = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-IMM-1",
+            order_id="ORD-IMM-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+            import_batch=self.gw_batch,
+            created_by=self.user,
+        )
+        stl = BankSettlement(
+            settlement_reference="STL-IMM-1",
+            settlement_date=date(2026, 11, 28),
+            currency="INR",
+            gross_amount=Decimal("100.00"),
+            fee_amount=Decimal("2.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("98.00"),
+            import_batch=self.bank_batch,
+            created_by=self.user,
+        )
+        stl.save()
+        item = BankSettlementItem(
+            settlement=stl,
+            gateway_transaction=gw,
+            item_amount=Decimal("100.00"),
+            row_number=2,
+        )
+        item.save()
+        return {
+            "bus": bus,
+            "gw": gw,
+            "stl": stl,
+            "item": item,
+        }
+
+    def test_all_four_source_models_block_save_delete_and_queryset_mutations(self) -> None:
+        """All 4 source models block save variations, delete, update, bulk_update, and conflict upserts."""
+        records = self._create_source_fixtures()
+        bus = records["bus"]
+        gw = records["gw"]
+        stl = records["stl"]
+        item = records["item"]
+
+        specs = [
+            (
+                BusinessTransaction,
+                bus,
+                "amount",
+                Decimal("100.00"),
+                Decimal("999.00"),
+                BusinessTransaction(
+                    business_transaction_id="BUS-IMM-1",
+                    order_id="ORD-IMM-CONFLICT",
+                    amount=Decimal("777.00"),
+                    currency="INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                    import_batch=self.bus_batch,
+                    created_by=self.user,
+                ),
+                ["business_transaction_id"],
+            ),
+            (
+                GatewayTransaction,
+                gw,
+                "amount",
+                Decimal("100.00"),
+                Decimal("999.00"),
+                GatewayTransaction(
+                    gateway_transaction_id="GW-IMM-1",
+                    order_id="ORD-IMM-CONFLICT",
+                    amount=Decimal("777.00"),
+                    currency="INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                    import_batch=self.gw_batch,
+                    created_by=self.user,
+                ),
+                ["gateway_transaction_id"],
+            ),
+            (
+                BankSettlement,
+                stl,
+                "gross_amount",
+                Decimal("100.00"),
+                Decimal("999.00"),
+                BankSettlement(
+                    settlement_reference="STL-IMM-1",
+                    settlement_date=date(2026, 11, 28),
+                    currency="INR",
+                    gross_amount=Decimal("777.00"),
+                    fee_amount=Decimal("0.00"),
+                    refund_amount=Decimal("0.00"),
+                    adjustment_amount=Decimal("0.00"),
+                    net_amount=Decimal("777.00"),
+                    import_batch=self.bank_batch,
+                    created_by=self.user,
+                ),
+                ["settlement_reference"],
+            ),
+            (
+                BankSettlementItem,
+                item,
+                "item_amount",
+                Decimal("100.00"),
+                Decimal("999.00"),
+                BankSettlementItem(
+                    settlement=stl,
+                    gateway_transaction=gw,
+                    item_amount=Decimal("777.00"),
+                    row_number=2,
+                ),
+                ["settlement", "gateway_transaction"],
+            ),
+        ]
+
+        for model_cls, obj, field_name, orig_val, new_val, conflict_obj, unique_fields in specs:
+            # 1. Saving existing persisted record with NO changes fails
+            with self.assertRaises(ImmutableSourceRecordError):
+                obj.save()
+
+            # 2. Updating persisted record via save(), save(update_fields=...), save(force_update=True) fails
+            setattr(obj, field_name, new_val)
+            with self.assertRaises(ImmutableSourceRecordError):
+                obj.save()
+            with self.assertRaises(ImmutableSourceRecordError):
+                obj.save(update_fields=[field_name])
+            with self.assertRaises(ImmutableSourceRecordError):
+                obj.save(force_update=True)
+            with self.assertRaises(ImmutableSourceRecordError):
+                obj.save(force_insert=True)
+
+            # 3. Deleting existing persisted record via instance delete() fails
+            with self.assertRaises(ImmutableSourceRecordError):
+                obj.delete()
+
+            # 4. QuerySet.update() fails (manager & filtered queryset)
+            with self.assertRaises(ImmutableSourceRecordError):
+                model_cls.objects.filter(pk=obj.pk).update(**{field_name: new_val})
+            with self.assertRaises(ImmutableSourceRecordError):
+                model_cls.objects.update(**{field_name: new_val})
+
+            # 5. QuerySet.delete() fails
+            with self.assertRaises(ImmutableSourceRecordError):
+                model_cls.objects.filter(pk=obj.pk).delete()
+            with self.assertRaises(ImmutableSourceRecordError):
+                model_cls.objects.all().delete()
+
+            # 6. QuerySet.bulk_update() fails
+            with self.assertRaises(ImmutableSourceRecordError):
+                model_cls.objects.bulk_update([obj], [field_name])
+            with self.assertRaises(ImmutableSourceRecordError):
+                model_cls.objects.filter(pk=obj.pk).bulk_update([obj], [field_name])
+
+            # 7. bulk_create(update_conflicts=True) fails
+            with self.assertRaises(ImmutableSourceRecordError):
+                model_cls.objects.bulk_create(
+                    [conflict_obj],
+                    update_conflicts=True,
+                    update_fields=[field_name],
+                    unique_fields=unique_fields,
+                )
+
+            # 8. DB record still exists with exact original values untouched
+            fresh = model_cls.objects.get(pk=obj.pk)
+            self.assertEqual(getattr(fresh, field_name), orig_val)
+            self.assertEqual(model_cls.objects.count(), 1)
+
+        # Reverse related manager mutations are also blocked
+        with self.assertRaises(ImmutableSourceRecordError):
+            self.bus_batch.business_transactions.update(amount=Decimal("555.00"))
+        with self.assertRaises(ImmutableSourceRecordError):
+            stl.items.all().delete()
+        bus.refresh_from_db()
+        item.refresh_from_db()
+        self.assertEqual(bus.amount, Decimal("100.00"))
+        self.assertEqual(item.item_amount, Decimal("100.00"))
+
+        # Explicit PK construction cannot overwrite an existing row via UPDATE (hits PK IntegrityError)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                BusinessTransaction(
+                    id=bus.pk,
+                    business_transaction_id="BUS-IMM-PK-OVERWRITE",
+                    order_id="ORD-IMM-PK-OVERWRITE",
+                    amount=Decimal("888.00"),
+                    currency="INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                    created_by=self.user,
+                ).save()
+        bus.refresh_from_db()
+        self.assertEqual(bus.business_transaction_id, "BUS-IMM-1")
+        self.assertEqual(bus.amount, Decimal("100.00"))
+
+    def test_normal_bulk_create_inserts_remain_supported_across_all_source_models(self) -> None:
+        """Normal bulk_create() without update_conflicts continues working across all 4 models."""
+        bus_rows = BusinessTransaction.objects.bulk_create(
+            [
+                BusinessTransaction(
+                    business_transaction_id="BUS-BC-1",
+                    order_id="ORD-BC-1",
+                    amount=Decimal("50.00"),
+                    currency="INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                    import_batch=self.bus_batch,
+                    created_by=self.user,
+                ),
+                BusinessTransaction(
+                    business_transaction_id="BUS-BC-2",
+                    order_id="ORD-BC-2",
+                    amount=Decimal("60.00"),
+                    currency="USD",
+                    payment_status="PENDING",
+                    transaction_date=self.aware_dt,
+                    import_batch=self.bus_batch,
+                    created_by=self.user,
+                ),
+            ]
+        )
+        gw_rows = GatewayTransaction.objects.bulk_create(
+            [
+                GatewayTransaction(
+                    gateway_transaction_id="GW-BC-1",
+                    order_id="ORD-BC-1",
+                    amount=Decimal("50.00"),
+                    currency="INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                    import_batch=self.gw_batch,
+                    created_by=self.user,
+                ),
+                GatewayTransaction(
+                    gateway_transaction_id="GW-BC-2",
+                    order_id="ORD-BC-2",
+                    amount=Decimal("60.00"),
+                    currency="USD",
+                    payment_status="PENDING",
+                    transaction_date=self.aware_dt,
+                    import_batch=self.gw_batch,
+                    created_by=self.user,
+                ),
+            ]
+        )
+        stl_rows = BankSettlement.objects.bulk_create(
+            [
+                BankSettlement(
+                    settlement_reference="STL-BC-1",
+                    settlement_date=date(2026, 11, 28),
+                    currency="INR",
+                    gross_amount=Decimal("50.00"),
+                    fee_amount=Decimal("0.00"),
+                    refund_amount=Decimal("0.00"),
+                    adjustment_amount=Decimal("0.00"),
+                    net_amount=Decimal("50.00"),
+                    import_batch=self.bank_batch,
+                    created_by=self.user,
+                )
+            ]
+        )
+        item_rows = BankSettlementItem.objects.bulk_create(
+            [
+                BankSettlementItem(
+                    settlement=stl_rows[0],
+                    gateway_transaction=gw_rows[0],
+                    item_amount=Decimal("50.00"),
+                    row_number=2,
+                )
+            ]
+        )
+
+        self.assertEqual(len(bus_rows), 2)
+        self.assertEqual(len(gw_rows), 2)
+        self.assertEqual(len(stl_rows), 1)
+        self.assertEqual(len(item_rows), 1)
+        self.assertEqual(BusinessTransaction.objects.count(), 2)
+        self.assertEqual(GatewayTransaction.objects.count(), 2)
+        self.assertEqual(BankSettlement.objects.count(), 1)
+        self.assertEqual(BankSettlementItem.objects.count(), 1)

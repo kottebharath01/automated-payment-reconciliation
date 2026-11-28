@@ -123,6 +123,44 @@ If a database outage interrupts an upload after `ImportBatch` starts in `PROCESS
 2. Wait at least `STALE_IMPORT_AGE_MINUTES` (default `5` minutes) after `uploaded_at` so no live upload is in progress.
 3. Call `POST /api/imports/batches/<id>/mark-failed/` as an `ADMIN` user (optionally passing `{"reason": "..."}`). PostgreSQL acquires `FOR UPDATE` with a bounded lock timeout (`HTTP 409` if still locked/active), verifies zero linked financial records, marks the batch `FAILED`, and allows retrying the same CSV cleanly.
 
+### Phase 6: Payment Reconciliation Engine (`ADMIN` & `FINANCE`, except Recovery `ADMIN` Only)
+
+#### Architecture & Workflow
+Reconciliation executes using a two-tier PostgreSQL transaction architecture:
+1. **Trigger Serialization:** Outside any transaction, `trigger_reconciliation()` acquires a fail-fast session-level PostgreSQL advisory lock (`RECONCILIATION_TRIGGER_LOCK_ID`, `RECONCILIATION_LOCK_TIMEOUT_MS = 5000` default) and validates clean autocommit connection preconditions.
+2. **Tier 1 (`REPEATABLE READ` Snapshot):** Captures a canonical snapshot of all eligible `ImportBatch` rows (`COMPLETED` with `successful_records >= 1`) and their exact 7 sorted ID lists (`business_batch_ids`, `gateway_batch_ids`, `bank_batch_ids`, `business_transaction_ids`, `gateway_transaction_ids`, `bank_settlement_ids`, `bank_settlement_item_ids`), hashes them with SHA-256 (`scope_hash`), records partial-import warnings (`failed_records > 0` on eligible bank batches), enforces at most one `RUNNING` run and duplicate-scope protection (`confirm_rerun=true` to re-run), and creates a `RUNNING` `ReconciliationRun` plus `RECONCILIATION_RUN_STARTED` `AuditLog`.
+3. **Tier 2 (`FOR UPDATE` Matching & Persistence):** Locks the `RUNNING` row, deterministically evaluates Stage 1 (`ORDER_TRANSACTION`), Stage 2 (`ORDER_TRANSACTION`), and `SETTLEMENT_GROSS` records in Python `Decimal` (supporting `NUMERIC(18,2)` aggregates up to `9,999,999,999,999,999.99`), bulk-inserts `ReconciliationResult` rows, computes `total_records`, `matched_count`, and `mismatched_count` directly from persisted rows, transitions the run to `COMPLETED`, and records `RECONCILIATION_RUN_COMPLETED` (or safely marks `FAILED` with `RECONCILIATION_RUN_FAILED` on error so the scope can be retried).
+
+#### Reconciliation API Endpoints
+All reconciliation endpoints require authentication (`TokenAuthentication` or `SessionAuthentication`; unauthenticated requests return `HTTP 401`). All paginated list endpoints use `PageNumberPagination` with `PAGE_SIZE = 50`.
+
+- `POST /api/reconciliation/runs/` (**`ADMIN` & `FINANCE`**) — Trigger reconciliation (`{"confirm_rerun": false}` by default; rejects unknown keys, malformed JSON, and non-boolean `confirm_rerun` with `HTTP 400`).
+- `GET /api/reconciliation/runs/` (**`ADMIN` & `FINANCE`**) — Paginated list of runs (supports `?run_status=` and `?is_rerun=`; rejects currency filters with `HTTP 400`).
+- `GET /api/reconciliation/runs/<id>/` (**`ADMIN` & `FINANCE`**) — Retrieve run metadata including `snapshot_scope`.
+- `POST /api/reconciliation/runs/<id>/mark-failed/` (**`ADMIN` Only; `FINANCE` -> `HTTP 403`**) — Concurrency-safe stale `RUNNING` recovery endpoint (optional `{"reason": "..."}`).
+- `GET /api/reconciliation/results/` (**`ADMIN` & `FINANCE`**) — Paginated result list (supports logical `AND` filters: `?reconciliation_run=`, `?record_type=`, `?payment_match_status=`, `?settlement_match_status=`, `?review_status=`, `?order_id=`, `?business_currency=`, `?gateway_currency=`, `?settlement_currency=`, `?has_partial_bank_import_warning=`). Explicit currency filters accept `INR`, `USD`, or literal `NULL`; invalid values and ambiguous `?currency=` return `HTTP 400`.
+- `GET /api/reconciliation/results/<id>/` (**`ADMIN` & `FINANCE`**) — Read-only result detail including linked transaction/settlement summaries and snapshot-scoped `settlement_items` (resolved from `gateway_transaction.settlement_items` for `ORDER_TRANSACTION` or `bank_settlement.items` for `SETTLEMENT_GROSS`).
+
+#### Matching Statuses & Currency Comparison Rules
+- **Record Types:** `ORDER_TRANSACTION`, `SETTLEMENT_GROSS` (`settlement_items` returns `[]` cleanly when `gateway_transaction` or `bank_settlement` is null).
+- **Stage 1 (`payment_match_status`):** `CURRENCY_MISMATCH` > `AMOUNT_MISMATCH` > `STATUS_MISMATCH` > `MATCHED`, plus `MISSING_IN_BUSINESS` and `MISSING_IN_GATEWAY`. Currencies (`INR`/`USD`) must match before payment amounts are compared.
+- **Stage 2 (`settlement_match_status`):** `NOT_CHECKED` when 0 eligible bank batches exist in the snapshot or when Stage 1/gateway status is non-`SUCCESS`; otherwise aggregates snapshot settlement items for each `GatewayTransaction` (`INCLUDED`, `MISSING_FROM_SETTLEMENT`, `SETTLEMENT_AMOUNT_MISMATCH`, `SETTLEMENT_CURRENCY_MISMATCH`).
+- **Settlement Gross (`SETTLEMENT_GROSS`):** Inspects the currency of every linked `GatewayTransaction` inside each `BankSettlement`. Cross-currency items never sum across currencies (`SETTLEMENT_CURRENCY_MISMATCH` with null aggregate sum/diff); same-currency items compare `SUM(item_amount)` against `BankSettlement.gross_amount` (`INCLUDED` or `SETTLEMENT_AMOUNT_MISMATCH`).
+- **Review & Stage Precedence:** `review_status` is `NOT_REQUIRED` when no discrepancies exist or `OPEN` when any mismatch is detected (`comparison_stage` records `PAYMENT` or `SETTLEMENT` when numeric differences apply).
+
+#### Stale Reconciliation Run Recovery (`ADMIN` Runbook)
+If an unexpected worker crash leaves a `ReconciliationRun` stuck in `RUNNING`:
+1. Inspect runs via `GET /api/reconciliation/runs/?run_status=RUNNING`.
+2. Wait at least `STALE_RECONCILIATION_AGE_MINUTES` (default `5` minutes) after `started_at`.
+3. Call `POST /api/reconciliation/runs/<id>/mark-failed/` as `ADMIN` (never acquires Step 3's advisory lock; sets `SET LOCAL lock_timeout = '3000ms'` and `select_for_update()`). If a live Tier 2 transaction holds the row lock, PostgreSQL SQLSTATE `55P03` returns `HTTP 409 Conflict`. Recovery verifies zero `ReconciliationResult` rows exist, transitions the run to `FAILED`, writes one `RECONCILIATION_RUN_FAILED` `AuditLog` (`recovery_mode = ADMIN_STALE_RECOVERY`), and unblocks subsequent triggers.
+
+#### Common Reconciliation HTTP Errors
+- `400 Bad Request` — Empty reconciliation scope (`empty_reconciliation_scope`), malformed JSON/`NaN`, unexpected keys, invalid booleans/statuses, ambiguous `?currency=`, invalid currency filter, or premature recovery (`< 5` minutes).
+- `401 Unauthorized` — Missing/invalid authentication credentials.
+- `403 Forbidden` — Inactive user or non-`ADMIN` attempting `/mark-failed/`.
+- `404 Not Found` — Non-existent run or result ID.
+- `409 Conflict` — Active `RUNNING` run exists, duplicate `COMPLETED` scope without `confirm_rerun=true`, advisory lock timeout, non-`RUNNING` or results-populated run during recovery, or concurrent `55P03` row lock during recovery.
+
 ## Running Tests & Coverage
 
 ```powershell

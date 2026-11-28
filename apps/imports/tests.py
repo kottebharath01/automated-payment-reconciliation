@@ -1089,8 +1089,26 @@ class BankSettlementConcurrencyAndRecoveryTests(TransactionTestCase):
         )
         self.assertEqual(self.client.post(url, {}, format="json").status_code, status.HTTP_409_CONFLICT)
 
-        # Clean empty stale PROCESSING batch -> ADMIN recovers -> 200; repeat -> 409; retry succeeds -> 201
-        linked_stl.delete()
+        # Linked settlement still blocks recovery on stale_batch -> 409 and remains intact
+        self.assertEqual(self.client.post(url, {}, format="json").status_code, status.HTTP_409_CONFLICT)
+        self.assertTrue(BankSettlement.objects.filter(pk=linked_stl.pk).exists())
+
+        # A second clean, aged PROCESSING batch can be recovered cleanly -> 200; repeat -> 409
+        clean_stale_batch = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="clean_stale.csv",
+            file_hash=hashlib.sha256(b"clean-stale-retry-file").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        ImportBatch.objects.filter(pk=clean_stale_batch.id).update(
+            uploaded_at=dj_timezone.now() - timedelta(minutes=6)
+        )
+        clean_url = reverse("import-batch-mark-failed", args=[clean_stale_batch.id])
+        self.assertEqual(self.client.post(clean_url, {}, format="json").status_code, status.HTTP_200_OK)
+        self.assertEqual(self.client.post(clean_url, {}, format="json").status_code, status.HTTP_409_CONFLICT)
+
+        # Aged stuck upload with matching hash blocks duplicate CSV until Admin recovers, then retry -> 201
         GatewayTransaction.objects.create(
             gateway_transaction_id="GW-REC-1",
             order_id="ORD-REC-1",

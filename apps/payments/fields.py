@@ -4,17 +4,20 @@ from decimal import Decimal
 
 from django.db import models
 
+from apps.imports.validators import MAX_MONETARY_AMOUNT
 from apps.payments.validators import validate_monetary_amount
 
 
 class MonetaryDecimalField(models.DecimalField):
     """
-    DecimalField storing PostgreSQL NUMERIC(12, 2) with strict precision validation.
+    DecimalField storing exact financial NUMERIC values with strict precision validation.
 
     Rejects Python float, bool, non-finite values, and >2 meaningful decimal places
     during ORM preparation (`to_python`, `objects.create()`, `save()`, and
-    `QuerySet.update()`), while normalizing valid trailing fractional zeros such as
+    `validate()`), while normalizing valid trailing fractional zeros such as
     `Decimal("10.500")` to `Decimal("10.50")` before Django's DecimalValidator runs.
+    Enforces a maximum magnitude matching `(max_digits, decimal_places)` — defaulting
+    to `9,999,999,999.99` for `(12, 2)` and `9,999,999,999,999,999.99` for `(18, 2)`.
     """
 
     def __init__(
@@ -37,6 +40,14 @@ class MonetaryDecimalField(models.DecimalField):
             **kwargs,
         )
 
+    @property
+    def max_monetary_amount(self) -> Decimal:
+        """Compute exact maximum Decimal magnitude supported by (max_digits, decimal_places)."""
+        if self.max_digits is None or self.decimal_places is None:
+            return MAX_MONETARY_AMOUNT
+        scale_unit = Decimal("1").scaleb(-self.decimal_places)
+        return Decimal(10) ** (self.max_digits - self.decimal_places) - scale_unit
+
     def deconstruct(self):
         """Preserve non-default allow_zero/allow_negative options without altering Phase 4 migrations."""
         name, path, args, kwargs = super().deconstruct()
@@ -58,16 +69,20 @@ class MonetaryDecimalField(models.DecimalField):
             field_name=field_name,
             allow_zero=True,
             allow_negative=True,
+            max_amount=self.max_monetary_amount,
         )
 
     def validate(self, value, model_instance) -> None:
         """Enforce field-configured sign rules alongside base DecimalField checks."""
         super().validate(value, model_instance)
+        if value is None:
+            return
         validate_monetary_amount(
             value,
             field_name=self.name or "amount",
             allow_zero=self.allow_zero,
             allow_negative=self.allow_negative,
+            max_amount=self.max_monetary_amount,
         )
 
     def pre_save(self, model_instance, add):

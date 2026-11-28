@@ -20,8 +20,136 @@ from apps.payments.validators import (
 )
 
 
-class BasePaymentTransaction(models.Model):
+class ImmutableSourceRecordError(DjangoValidationError):
+    """Raised when attempting to update or delete a persisted source financial record."""
+
+
+class ImmutableSourceQuerySet(models.QuerySet):
+    """
+    QuerySet blocking persisted-row mutations on immutable financial source models.
+
+    Application-level Django ORM guard only: protects ORM, API, and Admin code paths
+    without adding database triggers or tables. Raw SQL or direct privileged database
+    modifications bypass Python/ORM protections (acknowledged V1 limitation).
+    """
+
+    def _raise_immutable(self, operation: str) -> None:
+        raise ImmutableSourceRecordError(
+            f"{self.model.__name__} records are immutable after creation; "
+            f"{operation} is not permitted."
+        )
+
+    def update(self, **kwargs):
+        self._raise_immutable("QuerySet.update()")
+
+    async def aupdate(self, **kwargs):
+        self._raise_immutable("QuerySet.aupdate()")
+
+    def delete(self):
+        self._raise_immutable("QuerySet.delete()")
+
+    async def adelete(self):
+        self._raise_immutable("QuerySet.adelete()")
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        self._raise_immutable("QuerySet.bulk_update()")
+
+    async def abulk_update(self, objs, fields, batch_size=None):
+        self._raise_immutable("QuerySet.abulk_update()")
+
+    def _validate_bulk_create_args(
+        self,
+        *,
+        update_conflicts: bool,
+        update_fields,
+        unique_fields,
+    ) -> None:
+        if update_conflicts or update_fields is not None or unique_fields is not None:
+            self._raise_immutable("QuerySet.bulk_create(update_conflicts=True)")
+
+    def bulk_create(
+        self,
+        objs,
+        batch_size=None,
+        ignore_conflicts=False,
+        update_conflicts=False,
+        update_fields=None,
+        unique_fields=None,
+    ):
+        self._validate_bulk_create_args(
+            update_conflicts=update_conflicts,
+            update_fields=update_fields,
+            unique_fields=unique_fields,
+        )
+        return super().bulk_create(
+            objs,
+            batch_size=batch_size,
+            ignore_conflicts=ignore_conflicts,
+            update_conflicts=False,
+            update_fields=None,
+            unique_fields=None,
+        )
+
+    async def abulk_create(
+        self,
+        objs,
+        batch_size=None,
+        ignore_conflicts=False,
+        update_conflicts=False,
+        update_fields=None,
+        unique_fields=None,
+    ):
+        self._validate_bulk_create_args(
+            update_conflicts=update_conflicts,
+            update_fields=update_fields,
+            unique_fields=unique_fields,
+        )
+        return await super().abulk_create(
+            objs,
+            batch_size=batch_size,
+            ignore_conflicts=ignore_conflicts,
+            update_conflicts=False,
+            update_fields=None,
+            unique_fields=None,
+        )
+
+
+ImmutableSourceManager = models.Manager.from_queryset(ImmutableSourceQuerySet)
+
+
+class ImmutableSourceModelMixin(models.Model):
+    """
+    Mixin enforcing creation-only persistence via Django ORM model methods.
+
+    Permits initial inserts (`_state.adding=True`) and rejects any `save()`,
+    `save(update_fields=...)`, `save(force_update=True)`, or `delete()` on already
+    persisted records. Raw SQL or direct database access bypasses this ORM layer.
+    """
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs) -> None:
+        if not self._state.adding or kwargs.get("force_update", False):
+            raise ImmutableSourceRecordError(
+                f"{self.__class__.__name__} records are immutable after creation and "
+                "cannot be updated."
+            )
+        if self.pk is not None:
+            kwargs.setdefault("force_insert", True)
+        super().save(*args, **kwargs)
+
+    def delete(self, using=None, keep_parents=False):
+        raise ImmutableSourceRecordError(
+            f"{self.__class__.__name__} records are immutable after creation and "
+            "cannot be deleted."
+        )
+
+
+class BasePaymentTransaction(ImmutableSourceModelMixin, models.Model):
     """Abstract base model sharing common payment transaction columns and validation."""
+
+    objects = ImmutableSourceManager()
 
     class Currency(models.TextChoices):
         INR = "INR", "INR"
@@ -234,8 +362,10 @@ class GatewayTransaction(BasePaymentTransaction):
         )
 
 
-class BankSettlement(models.Model):
+class BankSettlement(ImmutableSourceModelMixin, models.Model):
     """Represents a bank settlement payout header grouped by unique settlement_reference."""
+
+    objects = ImmutableSourceManager()
 
     settlement_reference = models.CharField(max_length=100, unique=True)
     settlement_date = models.DateField(db_index=True)
@@ -399,8 +529,10 @@ class BankSettlement(models.Model):
         )
 
 
-class BankSettlementItem(models.Model):
+class BankSettlementItem(ImmutableSourceModelMixin, models.Model):
     """Represents a single gateway transaction settlement line within a BankSettlement."""
+
+    objects = ImmutableSourceManager()
 
     settlement = models.ForeignKey(
         BankSettlement,
