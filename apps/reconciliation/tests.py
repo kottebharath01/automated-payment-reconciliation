@@ -485,7 +485,7 @@ class ReconciliationResultModelAndConstraintTests(TestCase):
                             order_id="ORD-BAD-REVIEW-VAL",
                             payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
                             settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
-                            review_status="INVESTIGATING",
+                            review_status="BOGUS_REVIEW",
                         )
                     ]
                 )
@@ -3451,6 +3451,23 @@ class ReconciliationAdminTests(TestCase):
             self.assertFalse(model_admin.has_change_permission(request))
             self.assertFalse(model_admin.has_delete_permission(request))
 
+        expected_workflow_fields = {
+            "investigation_notes",
+            "investigated_by",
+            "investigated_at",
+            "resolution_notes",
+            "resolved_by",
+            "resolved_at",
+            "reopen_reason",
+            "reopened_by",
+            "reopened_at",
+        }
+        self.assertTrue(expected_workflow_fields.issubset(set(res_admin.readonly_fields)))
+        self.assertEqual(
+            set(res_admin.get_readonly_fields(request)),
+            set(res_admin.readonly_fields),
+        )
+
 
 class ReconciliationSerializerTests(TestCase):
     """Targeted serializer validation, Decimal string output, and null-FK safety tests."""
@@ -3773,6 +3790,500 @@ class ReconciliationMinorIssuesVerificationTests(APITransactionTestCase):
         finally:
             user_lock_conn.rollback()
             user_lock_conn.close()
+
+
+class ReconciliationWorkflowConstraintTests(TransactionTestCase):
+    """Phase 7 Step 1 PostgreSQL CHECK constraint and multi-cycle schema matrix tests."""
+
+    def setUp(self) -> None:
+        self.user_a = User.objects.create_user(
+            username="p7s1_user_a",
+            email="p7s1_a@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.user_b = User.objects.create_user(
+            username="p7s1_user_b",
+            email="p7s1_b@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        self.user_c = User.objects.create_user(
+            username="p7s1_user_c",
+            email="p7s1_c@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.bank_batch = ImportBatch.objects.create(
+            uploaded_by=self.user_a,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="p7s1_bank.csv",
+            file_hash=hashlib.sha256(b"p7s1-bank").hexdigest(),
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        self.settlement = BankSettlement.objects.create(
+            settlement_reference="STL-P7S1-1",
+            settlement_date=date(2026, 11, 29),
+            currency="INR",
+            gross_amount=Decimal("100.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("100.00"),
+            import_batch=self.bank_batch,
+            created_by=self.user_a,
+        )
+        self.run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.COMPLETED,
+            scope_hash=hashlib.sha256(b"p7s1-run").hexdigest(),
+            total_records=2,
+            matched_count=1,
+            mismatched_count=1,
+            triggered_by=self.user_a,
+            completed_at=dj_timezone.now(),
+        )
+
+    def _create_exception_row(self, *, order_suffix: str, **overrides) -> ReconciliationResult:
+        defaults = {
+            "reconciliation_run": self.run,
+            "record_type": ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            "order_id": f"ORD-P7S1-{order_suffix}",
+            "payment_match_status": ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            "settlement_match_status": ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            "review_status": ReconciliationResult.ReviewStatus.OPEN,
+        }
+        defaults.update(overrides)
+        return ReconciliationResult.objects.create(**defaults)
+
+    def _create_clean_row(self, *, order_suffix: str, **overrides) -> ReconciliationResult:
+        defaults = {
+            "reconciliation_run": self.run,
+            "record_type": ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            "order_id": f"ORD-P7S1-CLEAN-{order_suffix}",
+            "payment_match_status": ReconciliationResult.PaymentMatchStatus.MATCHED,
+            "settlement_match_status": ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            "review_status": ReconciliationResult.ReviewStatus.NOT_REQUIRED,
+        }
+        defaults.update(overrides)
+        return ReconciliationResult.objects.create(**defaults)
+
+    def test_valid_workflow_matrix_rows_1_to_6_and_multi_cycle_transitions(self) -> None:
+        """Verify valid matrix rows 1-6, optional investigation notes, multi-cycle transitions, and PROTECT FKs."""
+        t1 = datetime(2026, 11, 29, 9, 0, tzinfo=timezone.utc)
+        t2 = datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc)
+        t3 = datetime(2026, 11, 29, 11, 0, tzinfo=timezone.utc)
+        t4 = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+        t5 = datetime(2026, 11, 29, 13, 0, tzinfo=timezone.utc)
+        t6 = datetime(2026, 11, 29, 14, 0, tzinfo=timezone.utc)
+
+        # Matrix #1: Initial OPEN with no workflow metadata
+        exc_initial = self._create_exception_row(order_suffix="M1")
+        exc_initial.full_clean()
+        self.assertEqual(exc_initial.investigation_notes, "")
+        self.assertIsNone(exc_initial.investigated_by)
+
+        # Matrix #2: INVESTIGATING first cycle (with empty notes and non-empty notes)
+        exc_inv_empty = self._create_exception_row(
+            order_suffix="M2-EMPTY",
+            review_status=ReconciliationResult.ReviewStatus.INVESTIGATING,
+            investigated_by=self.user_a,
+            investigated_at=t1,
+            investigation_notes="",
+        )
+        exc_inv_empty.full_clean()
+        exc_inv_notes = self._create_exception_row(
+            order_suffix="M2-NOTES",
+            review_status=ReconciliationResult.ReviewStatus.INVESTIGATING,
+            investigated_by=self.user_a,
+            investigated_at=t1,
+            investigation_notes="Checking gateway settlement delay.",
+        )
+        exc_inv_notes.full_clean()
+
+        # Matrix #3: RESOLVED first cycle
+        exc_res_1 = self._create_exception_row(
+            order_suffix="M3",
+            review_status=ReconciliationResult.ReviewStatus.RESOLVED,
+            investigated_by=self.user_a,
+            investigated_at=t1,
+            investigation_notes="Confirmed fee adjustment.",
+            resolved_by=self.user_a,
+            resolved_at=t2,
+            resolution_notes="Posted fee adjustment entry.",
+        )
+        exc_res_1.full_clean()
+
+        # Matrix #4: OPEN after resolution with valid reopening metadata
+        exc_reopen = self._create_exception_row(
+            order_suffix="M4",
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+            investigated_by=self.user_a,
+            investigated_at=t1,
+            investigation_notes="Confirmed fee adjustment.",
+            resolved_by=self.user_a,
+            resolved_at=t2,
+            resolution_notes="Posted fee adjustment entry.",
+            reopened_by=self.user_b,
+            reopened_at=t3,
+            reopen_reason="Fee adjustment amount did not match bank statement.",
+        )
+        exc_reopen.full_clean()
+
+        # Matrix #5: INVESTIGATING after reopening (preserving prior resolution & reopen metadata)
+        exc_reinv = self._create_exception_row(
+            order_suffix="M5",
+            review_status=ReconciliationResult.ReviewStatus.INVESTIGATING,
+            investigated_by=self.user_c,
+            investigated_at=t4,
+            investigation_notes="Re-evaluating bank advice #2.",
+            resolved_by=self.user_a,
+            resolved_at=t2,
+            resolution_notes="Posted fee adjustment entry.",
+            reopened_by=self.user_b,
+            reopened_at=t3,
+            reopen_reason="Fee adjustment amount did not match bank statement.",
+        )
+        exc_reinv.full_clean()
+
+        # Matrix #6: RESOLVED after second cycle (retaining reopen metadata)
+        exc_res_2 = self._create_exception_row(
+            order_suffix="M6",
+            review_status=ReconciliationResult.ReviewStatus.RESOLVED,
+            investigated_by=self.user_c,
+            investigated_at=t4,
+            investigation_notes="Re-evaluating bank advice #2.",
+            resolved_by=self.user_c,
+            resolved_at=t5,
+            resolution_notes="Corrected bank advice posted.",
+            reopened_by=self.user_b,
+            reopened_at=t3,
+            reopen_reason="Fee adjustment amount did not match bank statement.",
+        )
+        exc_res_2.full_clean()
+
+        # Also valid for mismatched SETTLEMENT_GROSS row across full multi-cycle sequence
+        gross = ReconciliationResult.objects.create(
+            reconciliation_run=self.run,
+            record_type=ReconciliationResult.RecordType.SETTLEMENT_GROSS,
+            bank_settlement=self.settlement,
+            payment_match_status=None,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_AMOUNT_MISMATCH,
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        # OPEN -> INVESTIGATING -> RESOLVED -> OPEN -> INVESTIGATING -> RESOLVED -> OPEN
+        gross.review_status = ReconciliationResult.ReviewStatus.INVESTIGATING
+        gross.investigated_by = self.user_a
+        gross.investigated_at = t1
+        gross.investigation_notes = "Cycle 1 investigation"
+        gross.save(update_fields=["review_status", "investigated_by", "investigated_at", "investigation_notes"])
+
+        gross.review_status = ReconciliationResult.ReviewStatus.RESOLVED
+        gross.resolved_by = self.user_a
+        gross.resolved_at = t2
+        gross.resolution_notes = "Cycle 1 resolved"
+        gross.save(update_fields=["review_status", "resolved_by", "resolved_at", "resolution_notes"])
+
+        gross.review_status = ReconciliationResult.ReviewStatus.OPEN
+        gross.reopened_by = self.user_b
+        gross.reopened_at = t3
+        gross.reopen_reason = "Reopened for audit"
+        gross.save(update_fields=["review_status", "reopened_by", "reopened_at", "reopen_reason"])
+
+        gross.review_status = ReconciliationResult.ReviewStatus.INVESTIGATING
+        gross.investigated_by = self.user_c
+        gross.investigated_at = t4
+        gross.investigation_notes = "Cycle 2 investigation"
+        gross.save(update_fields=["review_status", "investigated_by", "investigated_at", "investigation_notes"])
+
+        gross.review_status = ReconciliationResult.ReviewStatus.RESOLVED
+        gross.resolved_by = self.user_c
+        gross.resolved_at = t5
+        gross.resolution_notes = "Cycle 2 resolved"
+        gross.save(update_fields=["review_status", "resolved_by", "resolved_at", "resolution_notes"])
+
+        gross.review_status = ReconciliationResult.ReviewStatus.OPEN
+        gross.reopened_by = self.user_b
+        gross.reopened_at = t6
+        gross.reopen_reason = "Second reopen check"
+        gross.save(update_fields=["review_status", "reopened_by", "reopened_at", "reopen_reason"])
+        gross.refresh_from_db()
+        self.assertEqual(gross.review_status, ReconciliationResult.ReviewStatus.OPEN)
+        self.assertEqual(gross.resolved_by_id, self.user_c.id)
+        self.assertEqual(gross.reopened_by_id, self.user_b.id)
+
+        # All three workflow user FKs enforce PROTECT
+        for actor in (self.user_a, self.user_b, self.user_c):
+            with self.assertRaises(ProtectedError):
+                with transaction.atomic():
+                    actor.delete()
+
+    def test_invalid_workflow_matrix_rows_7_to_11_and_pair_constraints(self) -> None:
+        """PostgreSQL rejects all invalid workflow, metadata-pair, and NOT_REQUIRED combinations directly."""
+        now = dj_timezone.now()
+
+        invalid_cases = [
+            # Matrix #7: OPEN with previous resolution metadata but no reopening metadata
+            {
+                "label": "open-resolved-no-reopen",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.OPEN,
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                    "resolved_by": self.user_a,
+                    "resolved_at": now,
+                    "resolution_notes": "Prior resolution",
+                },
+            },
+            # Matrix #8: INVESTIGATING with previous resolution metadata but no reopening metadata
+            {
+                "label": "investigating-resolved-no-reopen",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.INVESTIGATING,
+                    "investigated_by": self.user_c,
+                    "investigated_at": now,
+                    "resolved_by": self.user_a,
+                    "resolved_at": now,
+                    "resolution_notes": "Prior resolution",
+                },
+            },
+            # Also invalid: OPEN with prior investigated_by set and no reopen
+            {
+                "label": "open-investigated-no-reopen",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.OPEN,
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                },
+            },
+            # Matrix #9: NOT_REQUIRED with any workflow metadata
+            {
+                "label": "not-req-inv-notes",
+                "clean": True,
+                "kwargs": {"investigation_notes": "Should fail"},
+            },
+            {
+                "label": "not-req-inv-actor",
+                "clean": True,
+                "kwargs": {"investigated_by": self.user_a, "investigated_at": now},
+            },
+            {
+                "label": "not-req-res",
+                "clean": True,
+                "kwargs": {
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                    "resolved_by": self.user_a,
+                    "resolved_at": now,
+                    "resolution_notes": "Should fail",
+                },
+            },
+            {
+                "label": "not-req-reopen",
+                "clean": True,
+                "kwargs": {
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                    "resolved_by": self.user_a,
+                    "resolved_at": now,
+                    "resolution_notes": "Prior",
+                    "reopened_by": self.user_b,
+                    "reopened_at": now,
+                    "reopen_reason": "Should fail",
+                },
+            },
+            # Matrix #10: RESOLVED with empty resolution notes
+            {
+                "label": "resolved-empty-notes",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.RESOLVED,
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                    "resolved_by": self.user_a,
+                    "resolved_at": now,
+                    "resolution_notes": "",
+                },
+            },
+            # Matrix #11: INVESTIGATING without investigator metadata
+            {
+                "label": "investigating-no-actor-no-time",
+                "clean": False,
+                "kwargs": {"review_status": ReconciliationResult.ReviewStatus.INVESTIGATING},
+            },
+            # Missing investigation timestamp
+            {
+                "label": "investigating-missing-ts",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.INVESTIGATING,
+                    "investigated_by": self.user_a,
+                    "investigated_at": None,
+                },
+            },
+            # Missing investigation actor
+            {
+                "label": "investigating-missing-actor",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.INVESTIGATING,
+                    "investigated_by": None,
+                    "investigated_at": now,
+                },
+            },
+            # Missing resolution timestamp
+            {
+                "label": "resolved-missing-ts",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.RESOLVED,
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                    "resolved_by": self.user_a,
+                    "resolved_at": None,
+                    "resolution_notes": "Fixed",
+                },
+            },
+            # Missing resolution actor
+            {
+                "label": "resolved-missing-actor",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.RESOLVED,
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                    "resolved_by": None,
+                    "resolved_at": now,
+                    "resolution_notes": "Fixed",
+                },
+            },
+            # Resolved without investigation actor
+            {
+                "label": "resolved-missing-investigator",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.RESOLVED,
+                    "investigated_by": None,
+                    "investigated_at": None,
+                    "resolved_by": self.user_a,
+                    "resolved_at": now,
+                    "resolution_notes": "Fixed",
+                },
+            },
+            # Missing reopening timestamp
+            {
+                "label": "reopen-missing-ts",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.OPEN,
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                    "resolved_by": self.user_a,
+                    "resolved_at": now,
+                    "resolution_notes": "Prior",
+                    "reopened_by": self.user_b,
+                    "reopened_at": None,
+                    "reopen_reason": "Need recheck",
+                },
+            },
+            # Missing reopening actor
+            {
+                "label": "reopen-missing-actor",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.OPEN,
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                    "resolved_by": self.user_a,
+                    "resolved_at": now,
+                    "resolution_notes": "Prior",
+                    "reopened_by": None,
+                    "reopened_at": now,
+                    "reopen_reason": "Need recheck",
+                },
+            },
+            # Missing reopening reason
+            {
+                "label": "reopen-missing-reason",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.OPEN,
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                    "resolved_by": self.user_a,
+                    "resolved_at": now,
+                    "resolution_notes": "Prior",
+                    "reopened_by": self.user_b,
+                    "reopened_at": now,
+                    "reopen_reason": "",
+                },
+            },
+            # Reopen without prior resolution
+            {
+                "label": "reopen-no-prior-resolution",
+                "clean": False,
+                "kwargs": {
+                    "review_status": ReconciliationResult.ReviewStatus.OPEN,
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                    "reopened_by": self.user_b,
+                    "reopened_at": now,
+                    "reopen_reason": "Cannot reopen unresolved item",
+                },
+            },
+        ]
+
+        for case in invalid_cases:
+            with self.subTest(case=case["label"]):
+                with self.assertRaises(IntegrityError):
+                    with transaction.atomic():
+                        if case["clean"]:
+                            self._create_clean_row(order_suffix=case["label"], **case["kwargs"])
+                        else:
+                            self._create_exception_row(order_suffix=case["label"], **case["kwargs"])
+
+        # Non-exception clean matches cannot enter OPEN, INVESTIGATING, or RESOLVED
+        for workflow_status, extra in (
+            (ReconciliationResult.ReviewStatus.OPEN, {}),
+            (
+                ReconciliationResult.ReviewStatus.INVESTIGATING,
+                {"investigated_by": self.user_a, "investigated_at": now},
+            ),
+            (
+                ReconciliationResult.ReviewStatus.RESOLVED,
+                {
+                    "investigated_by": self.user_a,
+                    "investigated_at": now,
+                    "resolved_by": self.user_a,
+                    "resolved_at": now,
+                    "resolution_notes": "Nope",
+                },
+            ),
+        ):
+            with self.subTest(clean_status=workflow_status):
+                with self.assertRaises(IntegrityError):
+                    with transaction.atomic():
+                        self._create_clean_row(
+                            order_suffix=f"wf-{workflow_status}",
+                            review_status=workflow_status,
+                            **extra,
+                        )
+                with self.assertRaises(IntegrityError):
+                    with transaction.atomic():
+                        ReconciliationResult.objects.create(
+                            reconciliation_run=self.run,
+                            record_type=ReconciliationResult.RecordType.SETTLEMENT_GROSS,
+                            bank_settlement=self.settlement,
+                            payment_match_status=None,
+                            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+                            review_status=workflow_status,
+                            **extra,
+                        )
 
 
 

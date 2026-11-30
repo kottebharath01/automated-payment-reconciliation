@@ -85,6 +85,9 @@ class ReconciliationResultAdmin(_ReadOnlyReconciliationAdmin):
         "settlement_currency",
         "amount_difference",
         "has_partial_bank_import_warning",
+        "investigated_by",
+        "resolved_by",
+        "reopened_by",
         "created_at",
     )
     list_filter = (
@@ -97,6 +100,9 @@ class ReconciliationResultAdmin(_ReadOnlyReconciliationAdmin):
         "gateway_currency",
         "settlement_currency",
         "has_partial_bank_import_warning",
+        "investigated_at",
+        "resolved_at",
+        "reopened_at",
         "created_at",
     )
     search_fields = (
@@ -105,6 +111,9 @@ class ReconciliationResultAdmin(_ReadOnlyReconciliationAdmin):
         "business_transaction__business_transaction_id",
         "gateway_transaction__gateway_transaction_id",
         "bank_settlement__settlement_reference",
+        "investigated_by__username",
+        "resolved_by__username",
+        "reopened_by__username",
     )
     ordering = ("reconciliation_run_id", "id")
     list_select_related = (
@@ -112,6 +121,9 @@ class ReconciliationResultAdmin(_ReadOnlyReconciliationAdmin):
         "business_transaction",
         "gateway_transaction",
         "bank_settlement",
+        "investigated_by",
+        "resolved_by",
+        "reopened_by",
     )
     readonly_fields = (
         "id",
@@ -136,5 +148,14 @@ class ReconciliationResultAdmin(_ReadOnlyReconciliationAdmin):
         "amount_difference",
         "has_partial_bank_import_warning",
         "mismatch_reasons",
+        "investigation_notes",
+        "investigated_by",
+        "investigated_at",
+        "resolution_notes",
+        "resolved_by",
+        "resolved_at",
+        "reopen_reason",
+        "reopened_by",
+        "reopened_at",
         "created_at",
     )

@@ -108,6 +108,8 @@ class ReconciliationResult(models.Model):
     class ReviewStatus(models.TextChoices):
         NOT_REQUIRED = "NOT_REQUIRED", "Not Required"
         OPEN = "OPEN", "Open"
+        INVESTIGATING = "INVESTIGATING", "Investigating"
+        RESOLVED = "RESOLVED", "Resolved"
 
     class ComparisonStage(models.TextChoices):
         PAYMENT = "PAYMENT", "Payment"
@@ -242,6 +244,33 @@ class ReconciliationResult(models.Model):
     )
     has_partial_bank_import_warning = models.BooleanField(default=False)
     mismatch_reasons = models.JSONField(default=list, blank=True)
+    investigation_notes = models.TextField(blank=True, default="")
+    investigated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="investigated_reconciliation_results",
+    )
+    investigated_at = models.DateTimeField(null=True, blank=True)
+    resolution_notes = models.TextField(blank=True, default="")
+    resolved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="resolved_reconciliation_results",
+    )
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    reopen_reason = models.TextField(blank=True, default="")
+    reopened_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="reopened_reconciliation_results",
+    )
+    reopened_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -378,7 +407,10 @@ class ReconciliationResult(models.Model):
                         )
                     )
                     | (
-                        models.Q(record_type="ORDER_TRANSACTION", review_status="OPEN")
+                        models.Q(
+                            record_type="ORDER_TRANSACTION",
+                            review_status__in=["OPEN", "INVESTIGATING", "RESOLVED"],
+                        )
                         & ~models.Q(
                             payment_match_status="MATCHED",
                             settlement_match_status__in=["INCLUDED", "NOT_CHECKED"],
@@ -389,11 +421,102 @@ class ReconciliationResult(models.Model):
                         & models.Q(settlement_match_status="INCLUDED")
                     )
                     | (
-                        models.Q(record_type="SETTLEMENT_GROSS", review_status="OPEN")
+                        models.Q(
+                            record_type="SETTLEMENT_GROSS",
+                            review_status__in=["OPEN", "INVESTIGATING", "RESOLVED"],
+                        )
                         & ~models.Q(settlement_match_status="INCLUDED")
                     )
                 ),
                 name="chk_recon_result_review_status_equiv",
+            ),
+            # Constraint 2: Non-exception (NOT_REQUIRED) records must contain zero workflow metadata.
+            models.CheckConstraint(
+                condition=(
+                    ~models.Q(review_status="NOT_REQUIRED")
+                    | models.Q(
+                        investigated_by__isnull=True,
+                        investigated_at__isnull=True,
+                        investigation_notes="",
+                        resolved_by__isnull=True,
+                        resolved_at__isnull=True,
+                        resolution_notes="",
+                        reopened_by__isnull=True,
+                        reopened_at__isnull=True,
+                        reopen_reason="",
+                    )
+                ),
+                name="chk_recon_result_not_req_no_workflow",
+            ),
+            # Constraint 3: Enforce paired actor/timestamp/notes integrity and causal prerequisites.
+            models.CheckConstraint(
+                condition=(
+                    (
+                        models.Q(
+                            investigated_by__isnull=True,
+                            investigated_at__isnull=True,
+                            investigation_notes="",
+                        )
+                        | models.Q(
+                            investigated_by__isnull=False,
+                            investigated_at__isnull=False,
+                        )
+                    )
+                    & (
+                        models.Q(
+                            resolved_by__isnull=True,
+                            resolved_at__isnull=True,
+                            resolution_notes="",
+                        )
+                        | (
+                            models.Q(
+                                resolved_by__isnull=False,
+                                resolved_at__isnull=False,
+                                investigated_by__isnull=False,
+                            )
+                            & ~models.Q(resolution_notes="")
+                        )
+                    )
+                    & (
+                        models.Q(
+                            reopened_by__isnull=True,
+                            reopened_at__isnull=True,
+                            reopen_reason="",
+                        )
+                        | (
+                            models.Q(
+                                reopened_by__isnull=False,
+                                reopened_at__isnull=False,
+                                resolved_by__isnull=False,
+                            )
+                            & ~models.Q(reopen_reason="")
+                        )
+                    )
+                ),
+                name="chk_recon_result_workflow_field_pairs",
+            ),
+            # Constraint 4: Each ReviewStatus requires its mandatory workflow state; whenever
+            # resolved_by IS NOT NULL and review_status != RESOLVED, reopened_by MUST be non-NULL.
+            models.CheckConstraint(
+                condition=(
+                    models.Q(review_status="NOT_REQUIRED")
+                    | (
+                        models.Q(review_status="OPEN")
+                        & (
+                            models.Q(investigated_by__isnull=True, resolved_by__isnull=True)
+                            | models.Q(reopened_by__isnull=False)
+                        )
+                    )
+                    | (
+                        models.Q(review_status="INVESTIGATING", investigated_by__isnull=False)
+                        & (
+                            models.Q(resolved_by__isnull=True)
+                            | models.Q(reopened_by__isnull=False)
+                        )
+                    )
+                    | models.Q(review_status="RESOLVED", resolved_by__isnull=False)
+                ),
+                name="chk_recon_result_status_requires_metadata",
             ),
         ]
 
