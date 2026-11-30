@@ -1,0 +1,1480 @@
+"""Comprehensive PostgreSQL integration, accuracy, timezone, RBAC, and query tests for reports."""
+
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+import hashlib
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+from django.contrib.auth.models import AnonymousUser
+from django.test import override_settings
+from django.urls import reverse
+from django.utils import timezone as dj_timezone
+from rest_framework import status
+from rest_framework.authtoken.models import Token
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.test import APIClient, APITransactionTestCase
+
+from apps.exceptions.services import AUDIT_ACTION_REOPENED, EXCEPTION_AUDIT_ENTITY_TYPE
+from apps.imports.models import ImportBatch
+from apps.payments.models import (
+    BankSettlement,
+    BankSettlementItem,
+    BusinessTransaction,
+    GatewayTransaction,
+)
+from apps.reconciliation.models import ReconciliationResult, ReconciliationRun
+from apps.reports.services import (
+    get_exception_summary_report,
+    get_financial_summary_report,
+    get_import_summary_report,
+    get_reconciliation_summary_report,
+)
+from apps.users.audit_services import record_audit_log
+from apps.users.models import AuditLog, User
+
+KOLKATA_TZ = ZoneInfo("Asia/Kolkata")
+
+
+class ReportsAPITests(APITransactionTestCase):
+    """Phase 8 test suite verifying formulas, currency isolation, snapshots, dates, RBAC, and SQL counts."""
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_user(
+            username="rpt_admin",
+            email="rpt_admin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        self.finance = User.objects.create_user(
+            username="rpt_finance",
+            email="rpt_finance@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.inactive_admin = User.objects.create_user(
+            username="rpt_inactive_admin",
+            email="rpt_inactive_admin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+            is_active=False,
+        )
+        self.admin_token = Token.objects.create(user=self.admin)
+        self.finance_token = Token.objects.create(user=self.finance)
+
+        self.admin_client = APIClient()
+        self.admin_client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+        self.finance_client = APIClient()
+        self.finance_client.credentials(HTTP_AUTHORIZATION=f"Token {self.finance_token.key}")
+
+        self.recon_url = reverse("report-reconciliation-summary")
+        self.financial_url = reverse("report-financial-summary")
+        self.exception_url = reverse("report-exception-summary")
+        self.import_url = reverse("report-import-summary")
+
+    def _create_batch(
+        self,
+        *,
+        source_type: str,
+        import_status: str = ImportBatch.ImportStatus.COMPLETED,
+        total_records: int = 1,
+        successful_records: int = 1,
+        failed_records: int = 0,
+        suffix: str = "1",
+    ) -> ImportBatch:
+        return ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=source_type,
+            file_name=f"{source_type.lower()}_{suffix}.csv",
+            file_hash=hashlib.sha256(f"{source_type}-{suffix}".encode()).hexdigest(),
+            import_status=import_status,
+            total_records=total_records,
+            successful_records=successful_records,
+            failed_records=failed_records,
+        )
+
+    def test_empty_datasets_all_reports_return_clean_zeros(self) -> None:
+        """All 4 report endpoints handle empty database cleanly with zero counts and '0.00' strings."""
+        recon_res = self.admin_client.get(self.recon_url)
+        self.assertEqual(recon_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(recon_res.data["runs"]["total_runs"], 0)
+        self.assertIsNone(recon_res.data["results"]["scope_run_id"])
+        self.assertEqual(recon_res.data["results"]["fully_matched_orders"], 0)
+
+        fin_res = self.finance_client.get(self.financial_url)
+        self.assertEqual(fin_res.status_code, status.HTTP_200_OK)
+        for curr in ("INR", "USD"):
+            curr_src = fin_res.data["source_totals"]["currencies"][curr]
+            self.assertEqual(curr_src["business_transactions"]["total_amount"], "0.00")
+            self.assertEqual(curr_src["gateway_transactions"]["total_amount"], "0.00")
+            self.assertEqual(curr_src["bank_settlements"]["net_amount"], "0.00")
+            self.assertEqual(curr_src["same_currency_settlement_items"]["total_item_amount"], "0.00")
+            curr_diff = fin_res.data["reconciliation_differences"]["currencies"][curr]
+            self.assertEqual(curr_diff["stage1_payment"]["net_signed_difference"], "0.00")
+            self.assertEqual(curr_diff["stage1_payment"]["sum_absolute_differences"], "0.00")
+            self.assertEqual(curr_diff["stage2_order_settlement"]["excluded_currency_mismatch_count"], 0)
+            self.assertEqual(curr_diff["stage2_settlement_gross"]["sum_absolute_differences"], "0.00")
+
+        exc_res = self.admin_client.get(self.exception_url)
+        self.assertEqual(exc_res.status_code, status.HTTP_200_OK)
+        self.assertIsNone(exc_res.data["scope_run_id"])
+        self.assertEqual(exc_res.data["totals"]["total_exceptions"], 0)
+        self.assertEqual(exc_res.data["resolution_statistics"]["resolution_rate_percent"], "0.00")
+        self.assertIsNone(exc_res.data["resolution_statistics"]["avg_resolution_seconds"])
+        self.assertEqual(exc_res.data["by_mismatch_reason"], [])
+
+        imp_res = self.finance_client.get(self.import_url)
+        self.assertEqual(imp_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(imp_res.data["batches"]["total_batches"], 0)
+        self.assertEqual(imp_res.data["duplicate_rejection_events"]["duplicate_upload_rejections"], 0)
+
+    def test_authentication_and_role_permissions_api_and_services(self) -> None:
+        """Unauthenticated -> 401; inactive or VIEWER -> 403; active ADMIN & FINANCE -> 200."""
+        anon = APIClient()
+        for url in (self.recon_url, self.financial_url, self.exception_url, self.import_url):
+            self.assertEqual(anon.get(url).status_code, status.HTTP_401_UNAUTHORIZED)
+
+        inactive_client = APIClient()
+        inactive_client.force_authenticate(user=self.inactive_admin)
+        viewer = SimpleNamespace(
+            id=999111,
+            username="rpt_viewer",
+            is_authenticated=True,
+            is_active=True,
+            role="VIEWER",
+        )
+        viewer_client = APIClient()
+        viewer_client.force_authenticate(user=viewer)
+
+        for bad_client in (inactive_client, viewer_client):
+            for url in (self.recon_url, self.financial_url, self.exception_url, self.import_url):
+                self.assertEqual(bad_client.get(url).status_code, status.HTTP_403_FORBIDDEN)
+
+        for good_client in (self.admin_client, self.finance_client):
+            for url in (self.recon_url, self.financial_url, self.exception_url, self.import_url):
+                self.assertEqual(good_client.get(url).status_code, status.HTTP_200_OK)
+
+        # Direct service-layer authorization checks
+        for bad_user in (None, AnonymousUser(), self.inactive_admin, viewer):
+            for svc in (
+                get_reconciliation_summary_report,
+                get_financial_summary_report,
+                get_exception_summary_report,
+                get_import_summary_report,
+            ):
+                with self.assertRaises(PermissionDenied):
+                    svc(user=bad_user)
+
+    def test_reconciliation_summary_formulas_runs_and_rerun_deduplication(self) -> None:
+        """
+        Verify distinct match categories (excluding NOT_CHECKED & SETTLEMENT_GROSS from
+        fully_matched_orders), latest COMPLETED default selection, rerun deduplication,
+        and 400/404 explicit run guards.
+        """
+        now = dj_timezone.now()
+        old_completed = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.COMPLETED,
+            scope_hash=hashlib.sha256(b"rpt-old-run").hexdigest(),
+            total_records=1,
+            matched_count=1,
+            mismatched_count=0,
+            triggered_by=self.admin,
+            completed_at=now - timedelta(hours=2),
+        )
+        # Seed result inside old run to confirm default report does NOT double-count historical reruns.
+        ReconciliationResult.objects.create(
+            reconciliation_run=old_completed,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-OLD-RERUN",
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.MATCHED,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            review_status=ReconciliationResult.ReviewStatus.NOT_REQUIRED,
+        )
+
+        latest_completed = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.COMPLETED,
+            scope_hash=hashlib.sha256(b"rpt-latest-run").hexdigest(),
+            is_rerun=True,
+            has_partial_bank_import=True,
+            total_records=12,
+            matched_count=4,
+            mismatched_count=8,
+            triggered_by=self.admin,
+            completed_at=now - timedelta(hours=1),
+        )
+        running_run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.RUNNING,
+            scope_hash=hashlib.sha256(b"rpt-running-run").hexdigest(),
+            triggered_by=self.admin,
+        )
+        failed_run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.FAILED,
+            scope_hash=hashlib.sha256(b"rpt-failed-run").hexdigest(),
+            error_message="Simulated failure",
+            triggered_by=self.admin,
+            completed_at=now,
+        )
+
+        bank_batch = self._create_batch(source_type=ImportBatch.SourceType.BANK, suffix="rec-sum")
+        stl_a = BankSettlement.objects.create(
+            settlement_reference="STL-RS-1",
+            settlement_date=date(2026, 11, 30),
+            currency="INR",
+            gross_amount=Decimal("100.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("100.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+        stl_b = BankSettlement.objects.create(
+            settlement_reference="STL-RS-2",
+            settlement_date=date(2026, 11, 30),
+            currency="INR",
+            gross_amount=Decimal("200.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("200.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+        stl_c = BankSettlement.objects.create(
+            settlement_reference="STL-RS-3",
+            settlement_date=date(2026, 11, 30),
+            currency="USD",
+            gross_amount=Decimal("50.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("50.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+
+        OrderType = ReconciliationResult.RecordType.ORDER_TRANSACTION
+        GrossType = ReconciliationResult.RecordType.SETTLEMENT_GROSS
+        Pay = ReconciliationResult.PaymentMatchStatus
+        Stl = ReconciliationResult.SettlementMatchStatus
+        Rev = ReconciliationResult.ReviewStatus
+
+        # 2 fully matched orders (MATCHED + INCLUDED)
+        for i in (1, 2):
+            ReconciliationResult.objects.create(
+                reconciliation_run=latest_completed,
+                record_type=OrderType,
+                order_id=f"ORD-FM-{i}",
+                payment_match_status=Pay.MATCHED,
+                settlement_match_status=Stl.INCLUDED,
+                review_status=Rev.NOT_REQUIRED,
+            )
+        # 1 NOT_CHECKED matched order (NOT fully_matched_orders!)
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_completed,
+            record_type=OrderType,
+            order_id="ORD-NC-1",
+            payment_match_status=Pay.MATCHED,
+            settlement_match_status=Stl.NOT_CHECKED,
+            review_status=Rev.NOT_REQUIRED,
+        )
+        # 3 payment mismatches (AMOUNT, STATUS, CURRENCY)
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_completed,
+            record_type=OrderType,
+            order_id="ORD-PM-1",
+            payment_match_status=Pay.AMOUNT_MISMATCH,
+            settlement_match_status=Stl.INCLUDED,
+            review_status=Rev.OPEN,
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_completed,
+            record_type=OrderType,
+            order_id="ORD-PM-2",
+            payment_match_status=Pay.STATUS_MISMATCH,
+            settlement_match_status=Stl.NOT_CHECKED,
+            review_status=Rev.OPEN,
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_completed,
+            record_type=OrderType,
+            order_id="ORD-PM-3",
+            payment_match_status=Pay.CURRENCY_MISMATCH,
+            settlement_match_status=Stl.NOT_CHECKED,
+            review_status=Rev.OPEN,
+        )
+        # Missing business & missing gateway
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_completed,
+            record_type=OrderType,
+            order_id="ORD-MB-1",
+            payment_match_status=Pay.MISSING_IN_BUSINESS,
+            settlement_match_status=Stl.NOT_CHECKED,
+            review_status=Rev.OPEN,
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_completed,
+            record_type=OrderType,
+            order_id="ORD-MG-1",
+            payment_match_status=Pay.MISSING_IN_GATEWAY,
+            settlement_match_status=Stl.NOT_CHECKED,
+            review_status=Rev.OPEN,
+        )
+        # Stage 2 order mismatches (payment MATCHED in Stage 1, failed Stage 2)
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_completed,
+            record_type=OrderType,
+            order_id="ORD-S2-MISS",
+            payment_match_status=Pay.MATCHED,
+            settlement_match_status=Stl.MISSING_FROM_SETTLEMENT,
+            review_status=Rev.OPEN,
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_completed,
+            record_type=OrderType,
+            order_id="ORD-S2-AMT",
+            payment_match_status=Pay.MATCHED,
+            settlement_match_status=Stl.SETTLEMENT_AMOUNT_MISMATCH,
+            review_status=Rev.OPEN,
+        )
+        # Clean & mismatched SETTLEMENT_GROSS records (NOT counted in matched_payment_transactions!)
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_completed,
+            record_type=GrossType,
+            bank_settlement=stl_a,
+            payment_match_status=None,
+            settlement_match_status=Stl.INCLUDED,
+            review_status=Rev.NOT_REQUIRED,
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_completed,
+            record_type=GrossType,
+            bank_settlement=stl_b,
+            payment_match_status=None,
+            settlement_match_status=Stl.SETTLEMENT_AMOUNT_MISMATCH,
+            review_status=Rev.OPEN,
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_completed,
+            record_type=GrossType,
+            bank_settlement=stl_c,
+            payment_match_status=None,
+            settlement_match_status=Stl.SETTLEMENT_CURRENCY_MISMATCH,
+            review_status=Rev.OPEN,
+        )
+
+        # Default picks latest COMPLETED run cleanly
+        res = self.finance_client.get(self.recon_url)
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            res.data["runs"],
+            {
+                "total_runs": 4,
+                "completed_runs": 2,
+                "running_runs": 1,
+                "failed_runs": 1,
+                "rerun_count": 1,
+                "partial_import_runs": 1,
+            },
+        )
+        self.assertEqual(
+            res.data["results"],
+            {
+                "scope_run_id": latest_completed.id,
+                "scope_run_status": "COMPLETED",
+                "total_results": 13,
+                "fully_matched_orders": 2,
+                "payment_matched_settlement_not_checked": 1,
+                "matched_payment_transactions": 5,  # 2 INCLUDED + 1 NOT_CHECKED + 1 MISSING_FROM_SETTLEMENT + 1 STL_AMT
+                "payment_mismatches": 3,
+                "missing_business_transactions": 1,
+                "missing_gateway_transactions": 1,
+                "missing_from_settlement": 1,
+                "order_settlement_mismatches": 1,
+                "clean_settlement_gross_records": 1,
+                "settlement_gross_mismatches": 2,
+            },
+        )
+
+        # Explicit older COMPLETED run
+        old_res = self.admin_client.get(
+            self.recon_url,
+            {"reconciliation_run": old_completed.id},
+        )
+        self.assertEqual(old_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(old_res.data["results"]["scope_run_id"], old_completed.id)
+        self.assertEqual(old_res.data["results"]["fully_matched_orders"], 1)
+
+        # Filtered by record_type=SETTLEMENT_GROSS
+        gross_res = self.admin_client.get(self.recon_url, {"record_type": "SETTLEMENT_GROSS"})
+        self.assertEqual(gross_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(gross_res.data["results"]["total_results"], 3)
+        self.assertEqual(gross_res.data["results"]["clean_settlement_gross_records"], 1)
+        self.assertEqual(gross_res.data["results"]["settlement_gross_mismatches"], 2)
+        self.assertEqual(gross_res.data["results"]["fully_matched_orders"], 0)
+
+        # Non-COMPLETED runs -> 400; missing run -> 404
+        for bad_run in (running_run.id, failed_run.id):
+            bad_res = self.admin_client.get(self.recon_url, {"reconciliation_run": bad_run})
+            self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            self.admin_client.get(self.recon_url, {"reconciliation_run": 99999999}).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_financial_summary_currency_isolation_signed_abs_multi_settlement_and_snapshot(self) -> None:
+        """
+        Verify strict INR/USD separation, zero multi-settlement double counting, signed & absolute
+        variance sums, currency-side exclusion counts, and explicit snapshot isolation.
+        """
+        dt = datetime(2026, 11, 20, 12, 0, tzinfo=KOLKATA_TZ)
+        bus_batch = self._create_batch(source_type=ImportBatch.SourceType.BUSINESS, suffix="fin-bus")
+        gw_batch = self._create_batch(source_type=ImportBatch.SourceType.GATEWAY, suffix="fin-gw")
+        bank_batch = self._create_batch(source_type=ImportBatch.SourceType.BANK, suffix="fin-bank")
+
+        # INR transactions inside snapshot
+        bus_inr_1 = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-FIN-1",
+            order_id="ORD-FIN-1",
+            amount=Decimal("200.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=dt,
+            import_batch=bus_batch,
+            created_by=self.finance,
+        )
+        # Gateway txn linked to TWO settlements (must NOT be double-counted!)
+        gw_inr_1 = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-FIN-1",
+            order_id="ORD-FIN-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=dt,
+            import_batch=gw_batch,
+            created_by=self.finance,
+        )
+        bus_inr_2 = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-FIN-2",
+            order_id="ORD-FIN-2",
+            amount=Decimal("50.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=dt,
+            import_batch=bus_batch,
+            created_by=self.finance,
+        )
+        gw_inr_2 = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-FIN-2",
+            order_id="ORD-FIN-2",
+            amount=Decimal("150.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=dt,
+            import_batch=gw_batch,
+            created_by=self.finance,
+        )
+
+        # USD transactions + cross-currency INR gateway under USD settlement
+        bus_usd = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-FIN-USD",
+            order_id="ORD-FIN-USD",
+            amount=Decimal("75.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=dt,
+            import_batch=bus_batch,
+            created_by=self.finance,
+        )
+        gw_usd = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-FIN-USD",
+            order_id="ORD-FIN-USD",
+            amount=Decimal("75.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=dt,
+            import_batch=gw_batch,
+            created_by=self.finance,
+        )
+        # Extra INR gateway settled inside USD bank settlement to test cross-currency exclusion
+        gw_cross = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-FIN-CROSS",
+            order_id="ORD-FIN-CROSS",
+            amount=Decimal("30.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=dt,
+            import_batch=gw_batch,
+            created_by=self.finance,
+        )
+
+        stl_inr_1 = BankSettlement.objects.create(
+            settlement_reference="STL-FIN-INR-1",
+            settlement_date=date(2026, 11, 20),
+            currency="INR",
+            gross_amount=Decimal("60.00"),
+            fee_amount=Decimal("5.00"),
+            refund_amount=Decimal("2.00"),
+            adjustment_amount=Decimal("-1.00"),
+            net_amount=Decimal("52.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+        stl_inr_2 = BankSettlement.objects.create(
+            settlement_reference="STL-FIN-INR-2",
+            settlement_date=date(2026, 11, 20),
+            currency="INR",
+            gross_amount=Decimal("200.00"),
+            fee_amount=Decimal("10.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("190.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+        stl_usd = BankSettlement.objects.create(
+            settlement_reference="STL-FIN-USD-1",
+            settlement_date=date(2026, 11, 20),
+            currency="USD",
+            gross_amount=Decimal("75.00"),
+            fee_amount=Decimal("2.50"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("72.50"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+
+        # Two INR settlement items referencing the same gw_inr_1 (60 + 40 = 100) + gw_inr_2 (140)
+        item_1 = BankSettlementItem.objects.create(
+            settlement=stl_inr_1,
+            gateway_transaction=gw_inr_1,
+            item_amount=Decimal("60.00"),
+            row_number=2,
+        )
+        item_2 = BankSettlementItem.objects.create(
+            settlement=stl_inr_2,
+            gateway_transaction=gw_inr_1,
+            item_amount=Decimal("40.00"),
+            row_number=2,
+        )
+        item_3 = BankSettlementItem.objects.create(
+            settlement=stl_inr_2,
+            gateway_transaction=gw_inr_2,
+            item_amount=Decimal("140.00"),
+            row_number=3,
+        )
+        item_usd = BankSettlementItem.objects.create(
+            settlement=stl_usd,
+            gateway_transaction=gw_usd,
+            item_amount=Decimal("75.00"),
+            row_number=2,
+        )
+        # Cross-currency item (INR gateway in USD settlement) -> excluded from same_currency_settlement_items!
+        item_cross = BankSettlementItem.objects.create(
+            settlement=stl_usd,
+            gateway_transaction=gw_cross,
+            item_amount=Decimal("30.00"),
+            row_number=3,
+        )
+
+        snapshot_scope = {
+            "business_transaction_ids": [bus_inr_1.id, bus_inr_2.id, bus_usd.id],
+            "gateway_transaction_ids": [gw_inr_1.id, gw_inr_2.id, gw_usd.id, gw_cross.id],
+            "bank_settlement_ids": [stl_inr_1.id, stl_inr_2.id, stl_usd.id],
+            "bank_settlement_item_ids": [item_1.id, item_2.id, item_3.id, item_usd.id, item_cross.id],
+        }
+        run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.COMPLETED,
+            scope_hash=hashlib.sha256(b"rpt-fin-run").hexdigest(),
+            snapshot_scope=snapshot_scope,
+            total_records=5,
+            matched_count=1,
+            mismatched_count=4,
+            triggered_by=self.admin,
+            completed_at=dj_timezone.now(),
+        )
+
+        # Stage 1 offsetting diffs: +100.00 and -100.00 -> net="0.00", abs="200.00"
+        ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-FIN-1",
+            business_transaction=bus_inr_1,
+            gateway_transaction=gw_inr_1,
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            comparison_stage=ReconciliationResult.ComparisonStage.PAYMENT,
+            business_amount=Decimal("200.00"),
+            business_currency="INR",
+            gateway_amount=Decimal("100.00"),
+            gateway_currency="INR",
+            settlement_item_amount=Decimal("100.00"),
+            settlement_currency="INR",
+            stage1_amount_difference=Decimal("100.00"),
+            stage2_amount_difference=Decimal("0.00"),
+            amount_difference=Decimal("100.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-FIN-2",
+            business_transaction=bus_inr_2,
+            gateway_transaction=gw_inr_2,
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_AMOUNT_MISMATCH,
+            comparison_stage=ReconciliationResult.ComparisonStage.PAYMENT,
+            business_amount=Decimal("50.00"),
+            business_currency="INR",
+            gateway_amount=Decimal("150.00"),
+            gateway_currency="INR",
+            settlement_item_amount=Decimal("140.00"),
+            settlement_currency="INR",
+            stage1_amount_difference=Decimal("-100.00"),
+            stage2_amount_difference=Decimal("10.00"),
+            amount_difference=Decimal("-100.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        # Stage 2 cross-currency mismatch (INR gateway vs USD settlement)
+        ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-FIN-CROSS",
+            gateway_transaction=gw_cross,
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.MISSING_IN_BUSINESS,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_CURRENCY_MISMATCH,
+            gateway_amount=Decimal("30.00"),
+            gateway_currency="INR",
+            settlement_item_amount=Decimal("30.00"),
+            settlement_currency="USD",
+            stage1_amount_difference=None,
+            stage2_amount_difference=None,
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        # SETTLEMENT_GROSS diff: stl_inr_2 gross=200 vs items=180 => +20.00
+        ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.SETTLEMENT_GROSS,
+            bank_settlement=stl_inr_2,
+            payment_match_status=None,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_AMOUNT_MISMATCH,
+            comparison_stage=ReconciliationResult.ComparisonStage.SETTLEMENT,
+            settlement_item_amount=Decimal("180.00"),
+            settlement_currency="INR",
+            stage2_amount_difference=Decimal("20.00"),
+            amount_difference=Decimal("20.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        # SETTLEMENT_GROSS cross-currency mismatch on stl_usd
+        ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.SETTLEMENT_GROSS,
+            bank_settlement=stl_usd,
+            payment_match_status=None,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_CURRENCY_MISMATCH,
+            settlement_currency="USD",
+            stage2_amount_difference=None,
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+
+        # Create newer transaction AFTER run snapshot to prove explicit run respects snapshot_scope!
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-POST-SNAP",
+            order_id="ORD-POST-SNAP",
+            amount=Decimal("999.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=dt + timedelta(days=1),
+            import_batch=bus_batch,
+            created_by=self.finance,
+        )
+
+        # 1. Explicit run query must strictly respect snapshot_scope (excludes BUS-POST-SNAP 999.00!)
+        snap_res = self.admin_client.get(self.financial_url, {"reconciliation_run": run.id})
+        self.assertEqual(snap_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(snap_res.data["source_totals"]["scope_mode"], "explicit_run_snapshot")
+        self.assertEqual(snap_res.data["source_totals"]["scope_run_id"], run.id)
+
+        inr_src = snap_res.data["source_totals"]["currencies"]["INR"]
+        self.assertEqual(inr_src["business_transactions"], {"count": 2, "total_amount": "250.00"})
+        # gw_inr_1 (100) + gw_inr_2 (150) + gw_cross (30) = 280.00 (no double-count of gw_inr_1!)
+        self.assertEqual(inr_src["gateway_transactions"], {"count": 3, "total_amount": "280.00"})
+        self.assertEqual(
+            inr_src["bank_settlements"],
+            {
+                "count": 2,
+                "gross_amount": "260.00",
+                "fee_amount": "15.00",
+                "refund_amount": "2.00",
+                "adjustment_amount": "-1.00",
+                "net_amount": "242.00",
+            },
+        )
+        self.assertEqual(
+            inr_src["same_currency_settlement_items"],
+            {"item_count": 3, "total_item_amount": "240.00"},
+        )
+
+        usd_src = snap_res.data["source_totals"]["currencies"]["USD"]
+        self.assertEqual(usd_src["business_transactions"], {"count": 1, "total_amount": "75.00"})
+        self.assertEqual(usd_src["gateway_transactions"], {"count": 1, "total_amount": "75.00"})
+        self.assertEqual(usd_src["same_currency_settlement_items"], {"item_count": 1, "total_item_amount": "75.00"})
+
+        # Check differences & currency-side exclusion counts
+        inr_diff = snap_res.data["reconciliation_differences"]["currencies"]["INR"]
+        self.assertEqual(inr_diff["stage1_payment"]["net_signed_difference"], "0.00")
+        self.assertEqual(inr_diff["stage1_payment"]["sum_absolute_differences"], "200.00")
+        self.assertEqual(inr_diff["stage2_order_settlement"]["net_signed_difference"], "10.00")
+        self.assertEqual(inr_diff["stage2_order_settlement"]["sum_absolute_differences"], "10.00")
+        self.assertEqual(inr_diff["stage2_order_settlement"]["excluded_currency_mismatch_count"], 1)
+        self.assertEqual(inr_diff["stage2_settlement_gross"]["net_signed_difference"], "20.00")
+
+        usd_diff = snap_res.data["reconciliation_differences"]["currencies"]["USD"]
+        # Cross-currency INR->USD mismatch increments USD currency-side count as well!
+        self.assertEqual(usd_diff["stage2_order_settlement"]["excluded_currency_mismatch_count"], 1)
+        self.assertEqual(usd_diff["stage2_settlement_gross"]["excluded_currency_mismatch_count"], 1)
+
+        # 2. Unscoped query includes newer BUS-POST-SNAP (250 + 999 = 1249.00)
+        unscoped = self.admin_client.get(self.financial_url)
+        self.assertEqual(unscoped.status_code, status.HTTP_200_OK)
+        self.assertEqual(unscoped.data["source_totals"]["scope_mode"], "all_source_records")
+        self.assertEqual(
+            unscoped.data["source_totals"]["currencies"]["INR"]["business_transactions"],
+            {"count": 3, "total_amount": "1249.00"},
+        )
+
+        # 3. Currency filter returns only selected currency block
+        usd_only = self.finance_client.get(self.financial_url, {"currency": "USD"})
+        self.assertEqual(usd_only.status_code, status.HTTP_200_OK)
+        self.assertEqual(set(usd_only.data["source_totals"]["currencies"].keys()), {"USD"})
+        self.assertEqual(set(usd_only.data["reconciliation_differences"]["currencies"].keys()), {"USD"})
+
+        # 4. RUNNING/FAILED run with valid snapshot_scope is allowed on financial-summary
+        failed_with_scope = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.FAILED,
+            scope_hash=hashlib.sha256(b"rpt-fin-failed-snap").hexdigest(),
+            snapshot_scope={"business_transaction_ids": [bus_usd.id]},
+            error_message="Stopped early",
+            triggered_by=self.admin,
+            completed_at=dj_timezone.now(),
+        )
+        failed_fin = self.admin_client.get(
+            self.financial_url,
+            {"reconciliation_run": failed_with_scope.id},
+        )
+        self.assertEqual(failed_fin.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            failed_fin.data["source_totals"]["currencies"]["USD"]["business_transactions"]["total_amount"],
+            "75.00",
+        )
+        self.assertEqual(
+            failed_fin.data["source_totals"]["currencies"]["INR"]["business_transactions"]["total_amount"],
+            "0.00",
+        )
+        self.assertEqual(
+            failed_fin.data["reconciliation_differences"]["currencies"]["USD"]["stage1_payment"]["net_signed_difference"],
+            "0.00",
+        )
+        self.assertEqual(
+            self.admin_client.get(self.financial_url, {"reconciliation_run": 99999999}).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_exception_summary_workflow_stats_timings_and_reasons(self) -> None:
+        """Verify workflow counts, exact JSONB reason tally, Decimal resolution durations, and audit reopens."""
+        base_dt = datetime(2026, 11, 25, 10, 0, tzinfo=KOLKATA_TZ)
+        run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.COMPLETED,
+            scope_hash=hashlib.sha256(b"rpt-exc-run").hexdigest(),
+            total_records=5,
+            matched_count=1,
+            mismatched_count=4,
+            triggered_by=self.admin,
+            completed_at=base_dt,
+        )
+        running_run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.RUNNING,
+            scope_hash=hashlib.sha256(b"rpt-exc-running").hexdigest(),
+            triggered_by=self.admin,
+        )
+
+        # Clean NOT_REQUIRED row (must be excluded)
+        ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-ES-CLEAN",
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.MATCHED,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            review_status=ReconciliationResult.ReviewStatus.NOT_REQUIRED,
+        )
+        exc_open = ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-ES-OPEN",
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+            mismatch_reasons=["Reason A", "Reason B"],
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-ES-INV",
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.STATUS_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            review_status=ReconciliationResult.ReviewStatus.INVESTIGATING,
+            investigated_by=self.finance,
+            investigated_at=base_dt + timedelta(minutes=10),
+            investigation_notes="Active review",
+            resolved_by=self.admin,
+            resolved_at=base_dt + timedelta(minutes=20),
+            resolution_notes="Prior resolved",
+            reopened_by=self.finance,
+            reopened_at=base_dt + timedelta(minutes=30),
+            reopen_reason="Reopened check",
+            mismatch_reasons=["Reason A"],
+        )
+        exc_res_1 = ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-ES-RES1",
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            review_status=ReconciliationResult.ReviewStatus.RESOLVED,
+            investigated_by=self.finance,
+            investigated_at=base_dt + timedelta(minutes=5),
+            investigation_notes="Checked 1",
+            resolved_by=self.admin,
+            resolved_at=base_dt + timedelta(seconds=120),
+            resolution_notes="Resolved in 120s",
+            mismatch_reasons=["Reason A", "Reason C"],
+        )
+        exc_res_2 = ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-ES-RES2",
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            review_status=ReconciliationResult.ReviewStatus.RESOLVED,
+            investigated_by=self.finance,
+            investigated_at=base_dt + timedelta(minutes=5),
+            investigation_notes="Checked 2",
+            resolved_by=self.admin,
+            resolved_at=base_dt + timedelta(seconds=300),
+            resolution_notes="Resolved in 300s",
+            reopened_by=self.admin,
+            reopened_at=base_dt + timedelta(seconds=200),
+            reopen_reason="Reopened earlier",
+            mismatch_reasons=["Reason B"],
+        )
+        # Pin exact created_at values so DurationField math is deterministic (120s and 300s -> avg 210s)
+        ReconciliationResult.objects.filter(
+            id__in=[exc_open.id, exc_res_1.id, exc_res_2.id]
+        ).update(created_at=base_dt)
+
+        # Record 3 historical EXCEPTION_REOPENED audit events across 2 exceptions
+        for target_id in (exc_res_2.id, exc_res_2.id):
+            record_audit_log(
+                user=self.admin,
+                action=AUDIT_ACTION_REOPENED,
+                entity_type=EXCEPTION_AUDIT_ENTITY_TYPE,
+                entity_id=str(target_id),
+                description="Reopen history event",
+            )
+        record_audit_log(
+            user=self.finance,
+            action=AUDIT_ACTION_REOPENED,
+            entity_type=EXCEPTION_AUDIT_ENTITY_TYPE,
+            entity_id=str(exc_open.id),
+            description="Ignored on CLOSED" if False else "Reopen history event",
+        )
+
+        res = self.admin_client.get(self.exception_url)
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["scope_run_id"], run.id)
+        self.assertEqual(
+            res.data["totals"],
+            {
+                "total_exceptions": 4,
+                "open_count": 1,
+                "investigating_count": 1,
+                "resolved_count": 2,
+                "has_reopen_history_count": 2,
+                "currently_reopened_count": 1,
+                "audit_reopen_events_count": 3,
+            },
+        )
+        self.assertEqual(
+            res.data["resolution_statistics"],
+            {
+                "resolution_rate_percent": "50.00",
+                "resolved_sample_count": 2,
+                "avg_resolution_seconds": "210.00",
+                "min_resolution_seconds": "120.00",
+                "max_resolution_seconds": "300.00",
+            },
+        )
+        self.assertEqual(
+            res.data["by_mismatch_reason"],
+            [
+                {"reason": "Reason A", "count": 3},
+                {"reason": "Reason B", "count": 2},
+                {"reason": "Reason C", "count": 1},
+            ],
+        )
+
+        # Exact JSONB mismatch_reason filter vs substring
+        exact_res = self.finance_client.get(self.exception_url, {"mismatch_reason": "Reason B"})
+        self.assertEqual(exact_res.data["totals"]["total_exceptions"], 2)
+        sub_res = self.finance_client.get(self.exception_url, {"mismatch_reason": "Reason"})
+        self.assertEqual(sub_res.data["totals"]["total_exceptions"], 0)
+
+        # review_status=OPEN returns null durations cleanly when 0 resolved match
+        open_only = self.finance_client.get(self.exception_url, {"review_status": "OPEN"})
+        self.assertEqual(open_only.status_code, status.HTTP_200_OK)
+        self.assertIsNone(open_only.data["resolution_statistics"]["avg_resolution_seconds"])
+
+        # Reject NOT_REQUIRED review_status & non-COMPLETED run -> 400; missing run -> 404
+        self.assertEqual(
+            self.admin_client.get(self.exception_url, {"review_status": "NOT_REQUIRED"}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.admin_client.get(self.exception_url, {"reconciliation_run": running_run.id}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.admin_client.get(self.exception_url, {"reconciliation_run": 99999999}).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_import_summary_batches_and_duplicate_audit_events(self) -> None:
+        """
+        Verify ImportBatch source/status counts, imported/rejected rows, AuditLog duplicate events,
+        and non-silent null behavior when import_batch or import_status is supplied.
+        """
+        b1 = self._create_batch(
+            source_type=ImportBatch.SourceType.BUSINESS,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+            total_records=10,
+            successful_records=10,
+            failed_records=0,
+            suffix="imp1",
+        )
+        b2 = self._create_batch(
+            source_type=ImportBatch.SourceType.BANK,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+            total_records=20,
+            successful_records=15,
+            failed_records=5,
+            suffix="imp2",
+        )
+        self._create_batch(
+            source_type=ImportBatch.SourceType.BANK,
+            import_status=ImportBatch.ImportStatus.FAILED,
+            total_records=8,
+            successful_records=0,
+            failed_records=8,
+            suffix="imp3",
+        )
+        self._create_batch(
+            source_type=ImportBatch.SourceType.GATEWAY,
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+            total_records=0,
+            successful_records=0,
+            failed_records=0,
+            suffix="imp4",
+        )
+
+        record_audit_log(
+            user=self.finance,
+            action="IMPORT_DUPLICATE_REJECTED",
+            entity_type="IMPORT_BATCH",
+            entity_id="",
+            description="Dup bank upload",
+            metadata={"source_type": "BANK"},
+        )
+        record_audit_log(
+            user=self.finance,
+            action="IMPORT_DUPLICATE_REJECTED",
+            entity_type="IMPORT_BATCH",
+            entity_id="",
+            description="Dup bus upload",
+            metadata={"source_type": "BUSINESS"},
+        )
+        record_audit_log(
+            user=self.finance,
+            action="BUSINESS_TRANSACTION_DUPLICATE_REJECTED",
+            entity_type="BUSINESS_TRANSACTION",
+            entity_id="",
+            description="Dup bus txn",
+            metadata={"order_id": "O1"},
+        )
+        record_audit_log(
+            user=self.finance,
+            action="GATEWAY_TRANSACTION_DUPLICATE_REJECTED",
+            entity_type="GATEWAY_TRANSACTION",
+            entity_id="",
+            description="Dup gw txn",
+            metadata={"order_id": "O2"},
+        )
+        record_audit_log(
+            user=self.finance,
+            action="GATEWAY_TRANSACTION_DUPLICATE_REJECTED",
+            entity_type="GATEWAY_TRANSACTION",
+            entity_id="",
+            description="Dup gw txn 2",
+            metadata={"order_id": "O3"},
+        )
+
+        res = self.admin_client.get(self.import_url)
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            res.data["batches"],
+            {
+                "total_batches": 4,
+                "completed_batches": 2,
+                "processing_batches": 1,
+                "failed_batches": 1,
+                "partial_batches": 1,
+                "total_records": 38,
+                "imported_records": 25,
+                "rejected_records": 13,
+            },
+        )
+        self.assertEqual(res.data["by_source_type"]["BANK"]["partial_batches"], 1)
+        self.assertEqual(res.data["by_source_type"]["BANK"]["rejected_records"], 13)
+        self.assertEqual(
+            res.data["duplicate_rejection_events"],
+            {
+                "filter_applied_note": None,
+                "duplicate_upload_rejections": 2,
+                "duplicate_business_transaction_rejections": 1,
+                "duplicate_gateway_transaction_rejections": 2,
+            },
+        )
+
+        # Filtering by source_type=BANK scopes upload dupes to BANK and zeroes BUS/GW API txn dupes
+        bank_res = self.finance_client.get(self.import_url, {"source_type": "BANK"})
+        self.assertEqual(bank_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            bank_res.data["duplicate_rejection_events"],
+            {
+                "filter_applied_note": None,
+                "duplicate_upload_rejections": 1,
+                "duplicate_business_transaction_rejections": 0,
+                "duplicate_gateway_transaction_rejections": 0,
+            },
+        )
+
+        # Filtering by import_batch or import_status must return null (NOT silent 0) + explanatory note
+        for filter_params in ({"import_batch": b2.id}, {"import_status": "COMPLETED"}):
+            batch_res = self.admin_client.get(self.import_url, filter_params)
+            self.assertEqual(batch_res.status_code, status.HTTP_200_OK)
+            dup_block = batch_res.data["duplicate_rejection_events"]
+            self.assertIsNotNone(dup_block["filter_applied_note"])
+            self.assertIsNone(dup_block["duplicate_upload_rejections"])
+            self.assertIsNone(dup_block["duplicate_business_transaction_rejections"])
+            self.assertIsNone(dup_block["duplicate_gateway_transaction_rejections"])
+
+        self.assertEqual(
+            self.admin_client.get(self.import_url, {"import_batch": b1.id}).data["batches"]["imported_records"],
+            10,
+        )
+
+    @override_settings(TIME_ZONE="Asia/Kolkata")
+    def test_timezone_date_boundaries_and_invalid_query_params(self) -> None:
+        """
+        Verify YYYY-MM-DD Asia/Kolkata boundary accuracy (23:59:59 IST included; next 00:00:00 IST
+        excluded) across started_at, transaction_date, settlement_date, created_at, uploaded_at,
+        plus HTTP 400 rejection of malformed dates, inverted ranges, and unsupported params.
+        """
+        in_boundary_ist = datetime(2026, 11, 10, 23, 59, 59, tzinfo=KOLKATA_TZ)
+        next_day_ist = datetime(2026, 11, 11, 0, 0, 0, tzinfo=KOLKATA_TZ)
+
+        bus_batch = self._create_batch(source_type=ImportBatch.SourceType.BUSINESS, suffix="tz1")
+        ImportBatch.objects.filter(pk=bus_batch.id).update(uploaded_at=in_boundary_ist)
+        bus_batch_late = self._create_batch(source_type=ImportBatch.SourceType.BUSINESS, suffix="tz2")
+        ImportBatch.objects.filter(pk=bus_batch_late.id).update(uploaded_at=next_day_ist)
+
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-TZ-IN",
+            order_id="ORD-TZ-IN",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=in_boundary_ist,
+            import_batch=bus_batch,
+            created_by=self.finance,
+        )
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-TZ-OUT",
+            order_id="ORD-TZ-OUT",
+            amount=Decimal("900.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=next_day_ist,
+            import_batch=bus_batch_late,
+            created_by=self.finance,
+        )
+        bank_batch = self._create_batch(source_type=ImportBatch.SourceType.BANK, suffix="tz-b")
+        ImportBatch.objects.filter(pk=bank_batch.id).update(uploaded_at=next_day_ist)
+        BankSettlement.objects.create(
+            settlement_reference="STL-TZ-IN",
+            settlement_date=date(2026, 11, 10),
+            currency="INR",
+            gross_amount=Decimal("100.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("100.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+        BankSettlement.objects.create(
+            settlement_reference="STL-TZ-OUT",
+            settlement_date=date(2026, 11, 11),
+            currency="INR",
+            gross_amount=Decimal("500.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("500.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+
+        run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.COMPLETED,
+            scope_hash=hashlib.sha256(b"tz-run-1").hexdigest(),
+            triggered_by=self.admin,
+            completed_at=in_boundary_ist,
+        )
+        ReconciliationRun.objects.filter(pk=run.id).update(started_at=in_boundary_ist)
+        run_late = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.FAILED,
+            scope_hash=hashlib.sha256(b"tz-run-2").hexdigest(),
+            triggered_by=self.admin,
+            completed_at=next_day_ist,
+        )
+        ReconciliationRun.objects.filter(pk=run_late.id).update(started_at=next_day_ist)
+
+        exc_in = ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-TZ-IN",
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        ReconciliationResult.objects.filter(pk=exc_in.id).update(created_at=in_boundary_ist)
+        exc_out = ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-TZ-OUT",
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        ReconciliationResult.objects.filter(pk=exc_out.id).update(created_at=next_day_ist)
+
+        window = {"date_from": "2026-11-10", "date_to": "2026-11-10"}
+        self.assertEqual(self.admin_client.get(self.recon_url, window).data["runs"]["total_runs"], 1)
+        fin = self.admin_client.get(self.financial_url, window).data["source_totals"]["currencies"]["INR"]
+        self.assertEqual(fin["business_transactions"]["total_amount"], "100.00")
+        self.assertEqual(fin["bank_settlements"]["gross_amount"], "100.00")
+        self.assertEqual(self.admin_client.get(self.exception_url, window).data["totals"]["total_exceptions"], 1)
+        self.assertEqual(self.admin_client.get(self.import_url, window).data["batches"]["total_batches"], 1)
+
+        # Invalid dates, inverted range, invalid choices, and unsupported query params -> 400
+        for url in (self.recon_url, self.financial_url, self.exception_url, self.import_url):
+            for bad_params in (
+                {"date_from": "2026-11-10T00:00:00Z"},
+                {"date_from": "2026-02-30"},
+                {"date_to": "not-a-date"},
+                {"date_from": "2026-11-12", "date_to": "2026-11-10"},
+                {"unsupported_param": "xyz"},
+            ):
+                self.assertEqual(
+                    self.admin_client.get(url, bad_params).status_code,
+                    status.HTTP_400_BAD_REQUEST,
+                    msg=f"{url} {bad_params}",
+                )
+
+        self.assertEqual(
+            self.admin_client.get(self.financial_url, {"currency": "EUR"}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.admin_client.get(self.recon_url, {"reconciliation_run": "0"}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.admin_client.get(self.import_url, {"source_type": "UNKNOWN"}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_query_count_constant_on_large_dataset(self) -> None:
+        """All 4 report endpoints run in O(1) bounded queries independent of row count."""
+        dt = datetime(2026, 11, 29, 10, 0, tzinfo=KOLKATA_TZ)
+        bus_batch = self._create_batch(
+            source_type=ImportBatch.SourceType.BUSINESS,
+            total_records=30,
+            successful_records=30,
+            suffix="scale-bus",
+        )
+        gw_batch = self._create_batch(
+            source_type=ImportBatch.SourceType.GATEWAY,
+            total_records=30,
+            successful_records=30,
+            suffix="scale-gw",
+        )
+        bank_batch = self._create_batch(
+            source_type=ImportBatch.SourceType.BANK,
+            total_records=30,
+            successful_records=30,
+            suffix="scale-bank",
+        )
+
+        BusinessTransaction.objects.bulk_create(
+            [
+                BusinessTransaction(
+                    business_transaction_id=f"BUS-SC-{i}",
+                    order_id=f"ORD-SC-{i}",
+                    amount=Decimal("100.00"),
+                    currency="INR" if i % 2 == 0 else "USD",
+                    payment_status="SUCCESS",
+                    transaction_date=dt,
+                    import_batch=bus_batch,
+                    created_by=self.finance,
+                )
+                for i in range(30)
+            ]
+        )
+        gw_objs = GatewayTransaction.objects.bulk_create(
+            [
+                GatewayTransaction(
+                    gateway_transaction_id=f"GW-SC-{i}",
+                    order_id=f"ORD-SC-{i}",
+                    amount=Decimal("95.00"),
+                    currency="INR" if i % 2 == 0 else "USD",
+                    payment_status="SUCCESS",
+                    transaction_date=dt,
+                    import_batch=gw_batch,
+                    created_by=self.finance,
+                )
+                for i in range(30)
+            ]
+        )
+        stl = BankSettlement.objects.create(
+            settlement_reference="STL-SC-1",
+            settlement_date=date(2026, 11, 29),
+            currency="INR",
+            gross_amount=Decimal("1425.00"),
+            fee_amount=Decimal("15.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("1410.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+        BankSettlementItem.objects.bulk_create(
+            [
+                BankSettlementItem(
+                    settlement=stl,
+                    gateway_transaction=gw,
+                    item_amount=Decimal("95.00"),
+                    row_number=idx + 2,
+                )
+                for idx, gw in enumerate(gw_objs[:15])
+            ]
+        )
+
+        run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.COMPLETED,
+            scope_hash=hashlib.sha256(b"scale-run").hexdigest(),
+            total_records=30,
+            matched_count=10,
+            mismatched_count=20,
+            triggered_by=self.admin,
+            completed_at=dj_timezone.now(),
+        )
+        results = ReconciliationResult.objects.bulk_create(
+            [
+                ReconciliationResult(
+                    reconciliation_run=run,
+                    record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+                    order_id=f"ORD-SC-{i}",
+                    payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+                    settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+                    comparison_stage=ReconciliationResult.ComparisonStage.PAYMENT,
+                    business_currency="INR" if i % 2 == 0 else "USD",
+                    gateway_currency="INR" if i % 2 == 0 else "USD",
+                    settlement_currency="INR",
+                    stage1_amount_difference=Decimal("5.00"),
+                    stage2_amount_difference=Decimal("0.00"),
+                    amount_difference=Decimal("5.00"),
+                    review_status=(
+                        ReconciliationResult.ReviewStatus.RESOLVED
+                        if i < 10
+                        else ReconciliationResult.ReviewStatus.OPEN
+                    ),
+                    investigated_by=self.finance if i < 10 else None,
+                    investigated_at=dj_timezone.now() if i < 10 else None,
+                    resolved_by=self.admin if i < 10 else None,
+                    resolved_at=(dj_timezone.now() + timedelta(seconds=60)) if i < 10 else None,
+                    resolution_notes="Resolved" if i < 10 else "",
+                    mismatch_reasons=[f"Mismatch bucket {i % 3}"],
+                )
+                for i in range(30)
+            ]
+        )
+        for idx in range(5):
+            record_audit_log(
+                user=self.admin,
+                action=AUDIT_ACTION_REOPENED,
+                entity_type=EXCEPTION_AUDIT_ENTITY_TYPE,
+                entity_id=str(results[idx].id),
+                description="Scale reopen audit",
+            )
+
+        # Query counts stay O(1) across 30+ objects:
+        # reconciliation-summary: TokenAuth(1) + target_run(1) + runs_agg(1) + results_agg(1) = 4 queries
+        with self.assertNumQueries(4):
+            r_rec = self.admin_client.get(self.recon_url)
+        self.assertEqual(r_rec.status_code, status.HTTP_200_OK)
+
+        # financial-summary: TokenAuth(1) + 4 grouped source aggs + diff_run(1) + 1 combined diff_agg = 7 queries
+        with self.assertNumQueries(7):
+            r_fin = self.admin_client.get(self.financial_url)
+        self.assertEqual(r_fin.status_code, status.HTTP_200_OK)
+
+        # exception-summary: TokenAuth(1) + target_run(1) + exc_agg(1) + values_list(1) + audit_reopen_count(1) = 5 queries
+        with self.assertNumQueries(5):
+            r_exc = self.admin_client.get(self.exception_url)
+        self.assertEqual(r_exc.status_code, status.HTTP_200_OK)
+
+        # import-summary: TokenAuth(1) + ImportBatch grouped agg(1) + AuditLog dup_agg(1) = 3 queries
+        with self.assertNumQueries(3):
+            r_imp = self.admin_client.get(self.import_url)
+        self.assertEqual(r_imp.status_code, status.HTTP_200_OK)
+
+    @override_settings(TIME_ZONE="Asia/Kolkata")
+    def test_exception_summary_reopen_audit_events_date_filtering(self) -> None:
+        """
+        Verify audit_reopen_events_count applies date_from/date_to to AuditLog.created_at
+        and counts every matching EXCEPTION_REOPENED event without collapsing to distinct IDs.
+        """
+        run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.COMPLETED,
+            scope_hash=hashlib.sha256(b"reopen-audit-date-run").hexdigest(),
+            triggered_by=self.admin,
+            completed_at=dj_timezone.now(),
+        )
+
+        # Case A: Exception created inside 2026-11-10 IST, reopen event pinned after 2026-11-10.
+        in_nov10 = datetime(2026, 11, 10, 14, 0, tzinfo=KOLKATA_TZ)
+        after_nov10 = datetime(2026, 11, 11, 0, 0, 0, tzinfo=KOLKATA_TZ)
+
+        exc_a = ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-REOPEN-OUT",
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        ReconciliationResult.objects.filter(pk=exc_a.id).update(created_at=in_nov10)
+
+        ev_after = record_audit_log(
+            user=self.admin,
+            action=AUDIT_ACTION_REOPENED,
+            entity_type=EXCEPTION_AUDIT_ENTITY_TYPE,
+            entity_id=str(exc_a.id),
+            description="Reopened after window",
+        )
+        AuditLog.objects.filter(pk=ev_after.id).update(created_at=after_nov10)
+
+        res_a = self.admin_client.get(
+            self.exception_url,
+            {"date_from": "2026-11-10", "date_to": "2026-11-10"},
+        )
+        self.assertEqual(res_a.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_a.data["totals"]["total_exceptions"], 1)
+        self.assertEqual(res_a.data["totals"]["audit_reopen_events_count"], 0)
+
+        # Case B: Exception created inside 2026-11-12 IST, reopen event inside 2026-11-12 (23:59:59 IST).
+        in_nov12 = datetime(2026, 11, 12, 9, 0, tzinfo=KOLKATA_TZ)
+        end_nov12 = datetime(2026, 11, 12, 23, 59, 59, tzinfo=KOLKATA_TZ)
+        exc_b = ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-REOPEN-IN",
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        ReconciliationResult.objects.filter(pk=exc_b.id).update(created_at=in_nov12)
+        ev_in = record_audit_log(
+            user=self.finance,
+            action=AUDIT_ACTION_REOPENED,
+            entity_type=EXCEPTION_AUDIT_ENTITY_TYPE,
+            entity_id=str(exc_b.id),
+            description="Reopened inside window",
+        )
+        AuditLog.objects.filter(pk=ev_in.id).update(created_at=end_nov12)
+
+        res_b = self.admin_client.get(
+            self.exception_url,
+            {"date_from": "2026-11-12", "date_to": "2026-11-12"},
+        )
+        self.assertEqual(res_b.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_b.data["totals"]["total_exceptions"], 1)
+        self.assertEqual(res_b.data["totals"]["audit_reopen_events_count"], 1)
+
+        # Case C: Multiple reopen events for the same exception within 2026-11-14 IST (+1 outside on Nov 15).
+        in_nov14 = datetime(2026, 11, 14, 10, 0, tzinfo=KOLKATA_TZ)
+        out_nov15 = datetime(2026, 11, 15, 0, 0, 0, tzinfo=KOLKATA_TZ)
+        exc_c = ReconciliationResult.objects.create(
+            reconciliation_run=run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-REOPEN-MULTI",
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        ReconciliationResult.objects.filter(pk=exc_c.id).update(created_at=in_nov14)
+
+        for minute in (15, 30, 45):
+            ev_multi = record_audit_log(
+                user=self.admin,
+                action=AUDIT_ACTION_REOPENED,
+                entity_type=EXCEPTION_AUDIT_ENTITY_TYPE,
+                entity_id=str(exc_c.id),
+                description=f"Reopen cycle minute {minute}",
+            )
+            AuditLog.objects.filter(pk=ev_multi.id).update(
+                created_at=datetime(2026, 11, 14, 11, minute, tzinfo=KOLKATA_TZ)
+            )
+        ev_c_out = record_audit_log(
+            user=self.admin,
+            action=AUDIT_ACTION_REOPENED,
+            entity_type=EXCEPTION_AUDIT_ENTITY_TYPE,
+            entity_id=str(exc_c.id),
+            description="Reopen outside Nov 14",
+        )
+        AuditLog.objects.filter(pk=ev_c_out.id).update(created_at=out_nov15)
+
+        res_c = self.admin_client.get(
+            self.exception_url,
+            {"date_from": "2026-11-14", "date_to": "2026-11-14"},
+        )
+        self.assertEqual(res_c.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_c.data["totals"]["total_exceptions"], 1)
+        self.assertEqual(res_c.data["totals"]["audit_reopen_events_count"], 3)
+
+        # Unfiltered across the whole run counts all 1 + 1 + 4 = 6 reopen events cleanly.
+        res_all = self.admin_client.get(self.exception_url)
+        self.assertEqual(res_all.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_all.data["totals"]["audit_reopen_events_count"], 6)
