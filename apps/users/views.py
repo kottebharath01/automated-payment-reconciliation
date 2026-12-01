@@ -29,6 +29,7 @@ class LoginView(APIView):
     """Authenticate a user and issue a DRF Token."""
 
     permission_classes = [AllowAny]
+    throttle_scope = "login"
 
     def post(self, request: Request) -> Response:
         serializer = LoginSerializer(data=request.data)

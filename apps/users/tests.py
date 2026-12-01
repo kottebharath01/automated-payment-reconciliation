@@ -1,19 +1,24 @@
 """Automated tests for custom User model, AuditLog, authentication, and permissions."""
 
+from contextlib import contextmanager
+import copy
 import json
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import Permission
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.test import LiveServerTestCase, RequestFactory, TestCase
+from django.test import LiveServerTestCase, RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
+from rest_framework.throttling import SimpleRateThrottle
 
 from apps.users.admin import AuditLogAdmin
 from apps.users.audit_services import record_audit_log
@@ -202,10 +207,16 @@ class UserModelAndAuditLogTests(TestCase):
         self.assertFalse(permission.has_permission(req_inactive, None))
 
 
+@override_settings(
+    SECURE_SSL_REDIRECT=False,
+    SESSION_COOKIE_SECURE=False,
+    CSRF_COOKIE_SECURE=False,
+)
 class AuthenticationAPITests(APITestCase):
     """Verify login, logout, token revocation, and current user APIs."""
 
     def setUp(self) -> None:
+        cache.clear()
         self.admin_user = User.objects.create_superuser(
             username="admin_user",
             email="admin_user@example.com",
@@ -218,6 +229,9 @@ class AuthenticationAPITests(APITestCase):
             first_name="Asha",
             last_name="Rao",
         )
+
+    def tearDown(self) -> None:
+        cache.clear()
 
     def test_login_success_returns_token_and_creates_audit_log(self) -> None:
         """Valid login returns DRF token, user summary, and USER_LOGIN audit log."""
@@ -308,10 +322,16 @@ class AuthenticationAPITests(APITestCase):
         self.assertEqual(audit_endpoint_resp.status_code, status.HTTP_404_NOT_FOUND)
 
 
+@override_settings(
+    SECURE_SSL_REDIRECT=False,
+    SESSION_COOKIE_SECURE=False,
+    CSRF_COOKIE_SECURE=False,
+)
 class UserManagementAPITests(APITestCase):
     """Verify Admin user management APIs and strict role enforcement."""
 
     def setUp(self) -> None:
+        cache.clear()
         self.admin_user = User.objects.create_superuser(
             username="admin_mgr",
             email="admin_mgr@example.com",
@@ -326,6 +346,9 @@ class UserManagementAPITests(APITestCase):
         )
         self.admin_token = Token.objects.create(user=self.admin_user)
         self.finance_token = Token.objects.create(user=self.finance_user)
+
+    def tearDown(self) -> None:
+        cache.clear()
 
     def _auth_as(self, token: Token | None) -> None:
         if token is None:
@@ -589,15 +612,24 @@ class UserManagementAPITests(APITestCase):
             self.assertNotIn(settings.SECRET_KEY, serialized_entry)
 
 
+@override_settings(
+    SECURE_SSL_REDIRECT=False,
+    SESSION_COOKIE_SECURE=False,
+    CSRF_COOKIE_SECURE=False,
+)
 class LiveHTTPWorkflowTests(LiveServerTestCase):
     """Execute real TCP HTTP requests against Django's running WSGI server."""
 
     def setUp(self) -> None:
+        cache.clear()
         self.admin_user = User.objects.create_superuser(
             username="live_admin",
             email="live_admin@example.com",
             password="LiveAdminPassword#2026",
         )
+
+    def tearDown(self) -> None:
+        cache.clear()
 
     def _http_request(
         self,
@@ -710,3 +742,106 @@ class LiveHTTPWorkflowTests(LiveServerTestCase):
 
         code, _ = self._http_request("GET", "/api/auth/me/", token=fin_token)
         self.assertEqual(code, 401)
+
+
+@override_settings(
+    SECURE_SSL_REDIRECT=False,
+    SESSION_COOKIE_SECURE=False,
+    CSRF_COOKIE_SECURE=False,
+)
+class RateLimitingAPITests(APITestCase):
+    """Verify login, anonymous API, and authenticated user rate limiting with HTTP 429."""
+
+    def setUp(self) -> None:
+        cache.clear()
+        self.user_a = User.objects.create_user(
+            username="throttle_user_a",
+            email="throttle_a@example.com",
+            password="ThrottlePasswordA#2026",
+        )
+        self.user_b = User.objects.create_user(
+            username="throttle_user_b",
+            email="throttle_b@example.com",
+            password="ThrottlePasswordB#2026",
+        )
+        self.token_a = Token.objects.create(user=self.user_a)
+        self.token_b = Token.objects.create(user=self.user_b)
+
+    def tearDown(self) -> None:
+        cache.clear()
+
+    @contextmanager
+    def _override_throttle_rates(self, *, anon: str, user: str, login: str):
+        rates = {
+            "anon": anon,
+            "user": user,
+            "login": login,
+        }
+        drf_settings = copy.deepcopy(settings.REST_FRAMEWORK)
+        drf_settings["DEFAULT_THROTTLE_RATES"] = rates
+        with (
+            override_settings(REST_FRAMEWORK=drf_settings),
+            patch.dict(SimpleRateThrottle.THROTTLE_RATES, rates, clear=False),
+        ):
+            yield
+
+    def test_login_throttling_returns_429_and_retry_after(self) -> None:
+        """Exceeding the login throttle scope returns HTTP 429 with Retry-After."""
+        with self._override_throttle_rates(anon="20/minute", user="20/minute", login="2/minute"):
+            for _ in range(2):
+                resp = self.client.post(
+                    reverse("auth-login"),
+                    {"username": "throttle_user_a", "password": "WrongPassword!"},
+                    format="json",
+                )
+                self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+            throttled = self.client.post(
+                reverse("auth-login"),
+                {"username": "throttle_user_a", "password": "ThrottlePasswordA#2026"},
+                format="json",
+            )
+            self.assertEqual(throttled.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+            self.assertIn("Retry-After", throttled.headers)
+            self.assertGreaterEqual(int(throttled.headers["Retry-After"]), 1)
+            self.assertIn("detail", throttled.data)
+
+    def test_anonymous_api_throttling_returns_429_and_leaves_health_unthrottled(self) -> None:
+        """Anonymous requests beyond anon limit return 429 on AllowAny DRF views, while /api/health/ stays open."""
+        with self._override_throttle_rates(anon="2/minute", user="20/minute", login="20/minute"):
+            for _ in range(2):
+                resp = self.client.post(
+                    reverse("auth-login"),
+                    {"username": "throttle_user_a", "password": "WrongPassword!"},
+                    format="json",
+                )
+                self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+            throttled = self.client.post(
+                reverse("auth-login"),
+                {"username": "throttle_user_a", "password": "WrongPassword!"},
+                format="json",
+            )
+            self.assertEqual(throttled.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+            self.assertIn("Retry-After", throttled.headers)
+            self.assertGreaterEqual(int(throttled.headers["Retry-After"]), 1)
+
+            health_resp = self.client.get(reverse("health-check"))
+            self.assertEqual(health_resp.status_code, status.HTTP_200_OK)
+
+    def test_authenticated_user_throttling_isolated_per_user(self) -> None:
+        """Authenticated throttle limits one user without blocking other active users."""
+        with self._override_throttle_rates(anon="20/minute", user="3/minute", login="10/minute"):
+            self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.token_a.key}")
+            for _ in range(3):
+                resp = self.client.get(reverse("auth-me"))
+                self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+            throttled_a = self.client.get(reverse("auth-me"))
+            self.assertEqual(throttled_a.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+            self.assertIn("Retry-After", throttled_a.headers)
+
+            # Separate user bucket remains unaffected
+            self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.token_b.key}")
+            ok_b = self.client.get(reverse("auth-me"))
+            self.assertEqual(ok_b.status_code, status.HTTP_200_OK)

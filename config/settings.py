@@ -26,6 +26,52 @@ def _get_bool_env(var_name: str, default: bool = False) -> bool:
     return raw_value.strip().lower() in ("true", "1", "yes", "on")
 
 
+def _get_int_env(var_name: str, default: int, *, min_value: int = 0) -> int:
+    """Parse and validate a bounded integer environment variable."""
+    raw_value = os.getenv(var_name)
+    if raw_value is None or not raw_value.strip():
+        return default
+    try:
+        parsed = int(raw_value.strip())
+    except ValueError as exc:
+        raise ValueError(f"{var_name} must be an integer, got '{raw_value}'.") from exc
+    if parsed < min_value:
+        raise ValueError(f"{var_name} must be >= {min_value}, got {parsed}.")
+    return parsed
+
+
+def _get_throttle_rate_env(var_name: str, default: str) -> str:
+    """Read a DRF throttle rate string from env, falling back when unset or blank."""
+    raw_value = os.getenv(var_name)
+    if raw_value is None or not raw_value.strip():
+        return default
+    return raw_value.strip()
+
+
+def _get_proxy_ssl_header(
+    var_name: str = "DJANGO_SECURE_PROXY_SSL_HEADER",
+) -> tuple[str, str] | None:
+    """
+    Parse optional SECURE_PROXY_SSL_HEADER ('HTTP_X_FORWARDED_PROTO,https').
+
+    Enable ONLY behind a trusted reverse proxy that strips and overwrites client headers.
+    """
+    raw_value = os.getenv(var_name)
+    if raw_value is None or not raw_value.strip():
+        return None
+    parts = [part.strip() for part in raw_value.split(",")]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError(
+            f"{var_name} must use 'HEADER_NAME,https' format (e.g. 'HTTP_X_FORWARDED_PROTO,https')."
+        )
+    header_name, header_value = parts
+    if not header_name.startswith("HTTP_") or header_value.lower() != "https":
+        raise ValueError(
+            f"{var_name} must specify an 'HTTP_*' WSGI header and 'https' protocol value."
+        )
+    return (header_name, header_value.lower())
+
+
 DEBUG = _get_bool_env("DJANGO_DEBUG", default=False)
 
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "").strip()
@@ -109,6 +155,21 @@ DATABASES = {
     }
 }
 
+# Cache backend for V1 DRF throttling.
+# LocMemCache is shared across threads within a single worker process and provides
+# best-effort rate limiting under concurrent requests (DRF uses non-atomic cache reads/writes).
+# Production V1 must run as a single multi-threaded worker process when using LocMemCache;
+# multi-worker or multi-node deployments require switching to a shared cache backend.
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "payment-reconciliation-throttle-cache",
+        "OPTIONS": {
+            "MAX_ENTRIES": 10000,
+        },
+    }
+}
+
 # Password validation
 AUTH_PASSWORD_VALIDATORS = [
     {
@@ -147,21 +208,72 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
     ],
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rest_framework.throttling.AnonRateThrottle",
+        "rest_framework.throttling.UserRateThrottle",
+        "rest_framework.throttling.ScopedRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": _get_throttle_rate_env("DRF_THROTTLE_RATE_ANON", "60/minute"),
+        "user": _get_throttle_rate_env("DRF_THROTTLE_RATE_USER", "600/minute"),
+        "login": _get_throttle_rate_env("DRF_THROTTLE_RATE_LOGIN", "10/minute"),
+    },
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 50,
 }
+
+drf_num_proxies = os.getenv("DJANGO_DRF_NUM_PROXIES", "").strip()
+if drf_num_proxies:
+    REST_FRAMEWORK["NUM_PROXIES"] = _get_int_env(
+        "DJANGO_DRF_NUM_PROXIES",
+        default=0,
+        min_value=0,
+    )
+
+if not DEBUG:
+    REST_FRAMEWORK["DEFAULT_RENDERER_CLASSES"] = [
+        "rest_framework.renderers.JSONRenderer",
+    ]
 
 # Domain constants for V1
 ALLOWED_CURRENCIES = ("INR", "USD")
 MAX_CSV_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_IMPORT_ERROR_DETAILS = 20
 
-# Security hardening when DEBUG is False
+# Security defaults & HTTPS/HSTS hardening
+SECURE_SSL_REDIRECT = False
+SESSION_COOKIE_SECURE = False
+CSRF_COOKIE_SECURE = False
+SECURE_HSTS_SECONDS = 0
+SECURE_HSTS_INCLUDE_SUBDOMAINS = False
+SECURE_HSTS_PRELOAD = False
+SECURE_PROXY_SSL_HEADER = None
+
 if not DEBUG:
     SECURE_CONTENT_TYPE_NOSNIFF = True
     SESSION_COOKIE_HTTPONLY = True
     CSRF_COOKIE_HTTPONLY = True
     X_FRAME_OPTIONS = "DENY"
+
+    # Fail-closed HTTPS and secure cookie defaults when DEBUG=False.
+    SECURE_SSL_REDIRECT = _get_bool_env("DJANGO_SECURE_SSL_REDIRECT", default=True)
+    SESSION_COOKIE_SECURE = _get_bool_env("DJANGO_SESSION_COOKIE_SECURE", default=True)
+    CSRF_COOKIE_SECURE = _get_bool_env("DJANGO_CSRF_COOKIE_SECURE", default=True)
+
+    # Keep HSTS disabled (0) until HTTPS is verified live (check --deploy reports W004 while 0).
+    SECURE_HSTS_SECONDS = _get_int_env("DJANGO_SECURE_HSTS_SECONDS", default=0, min_value=0)
+    if SECURE_HSTS_SECONDS > 0:
+        SECURE_HSTS_INCLUDE_SUBDOMAINS = _get_bool_env(
+            "DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS",
+            default=False,
+        )
+        SECURE_HSTS_PRELOAD = _get_bool_env(
+            "DJANGO_SECURE_HSTS_PRELOAD",
+            default=False,
+        )
+
+    # Enable ONLY behind a trusted reverse proxy that strips and overwrites client headers.
+    SECURE_PROXY_SSL_HEADER = _get_proxy_ssl_header("DJANGO_SECURE_PROXY_SSL_HEADER")
 
 # Application logging (never log passwords, tokens, or secret keys)
 LOGGING = {
