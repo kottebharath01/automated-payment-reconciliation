@@ -37,6 +37,56 @@ from apps.payments.settlement_services import (
     get_bank_settlements_queryset,
 )
 from apps.users.permissions import IsAdminOrFinanceRole
+from apps.users.validators import validate_allowed_query_params
+
+BUSINESS_TRANSACTIONS_ALLOWED_PARAMS = frozenset(
+    {
+        "page",
+        "order_id",
+        "business_transaction_id",
+        "currency",
+        "payment_status",
+        "import_batch",
+        "date_from",
+        "date_to",
+    }
+)
+GATEWAY_TRANSACTIONS_ALLOWED_PARAMS = frozenset(
+    {
+        "page",
+        "order_id",
+        "gateway_transaction_id",
+        "currency",
+        "payment_status",
+        "import_batch",
+        "date_from",
+        "date_to",
+    }
+)
+ORDER_LOOKUP_ALLOWED_PARAMS = frozenset({"order_id"})
+BANK_SETTLEMENTS_ALLOWED_PARAMS = frozenset(
+    {
+        "page",
+        "settlement_reference",
+        "currency",
+        "settlement_date",
+        "date_from",
+        "date_to",
+        "import_batch",
+    }
+)
+BANK_SETTLEMENT_ITEMS_ALLOWED_PARAMS = frozenset(
+    {
+        "page",
+        "settlement_reference",
+        "gateway_transaction_id",
+        "currency",
+        "settlement_date",
+        "date_from",
+        "date_to",
+        "import_batch",
+    }
+)
 
 
 class BusinessTransactionListCreateView(APIView):
@@ -46,6 +96,7 @@ class BusinessTransactionListCreateView(APIView):
     parser_classes = [DecimalSafeJSONParser]
 
     def get(self, request: Request) -> Response:
+        validate_allowed_query_params(request, allowed=BUSINESS_TRANSACTIONS_ALLOWED_PARAMS)
         queryset = get_business_transactions_queryset(
             order_id=request.query_params.get("order_id"),
             business_transaction_id=request.query_params.get("business_transaction_id"),
@@ -100,6 +151,7 @@ class GatewayTransactionListCreateView(APIView):
     parser_classes = [DecimalSafeJSONParser]
 
     def get(self, request: Request) -> Response:
+        validate_allowed_query_params(request, allowed=GATEWAY_TRANSACTIONS_ALLOWED_PARAMS)
         queryset = get_gateway_transactions_queryset(
             order_id=request.query_params.get("order_id"),
             gateway_transaction_id=request.query_params.get("gateway_transaction_id"),
@@ -153,6 +205,7 @@ class OrderTransactionLookupView(APIView):
     permission_classes = [IsAdminOrFinanceRole]
 
     def get(self, request: Request) -> Response:
+        validate_allowed_query_params(request, allowed=ORDER_LOOKUP_ALLOWED_PARAMS)
         pair = get_transactions_by_order_id(order_id=request.query_params.get("order_id"))
         return Response(
             OrderTransactionPairSerializer(pair).data,
@@ -166,6 +219,7 @@ class BankSettlementListView(APIView):
     permission_classes = [IsAdminOrFinanceRole]
 
     def get(self, request: Request) -> Response:
+        validate_allowed_query_params(request, allowed=BANK_SETTLEMENTS_ALLOWED_PARAMS)
         queryset = get_bank_settlements_queryset(
             settlement_reference=request.query_params.get("settlement_reference"),
             currency=request.query_params.get("currency"),
@@ -208,6 +262,7 @@ class BankSettlementItemListView(APIView):
     permission_classes = [IsAdminOrFinanceRole]
 
     def get(self, request: Request) -> Response:
+        validate_allowed_query_params(request, allowed=BANK_SETTLEMENT_ITEMS_ALLOWED_PARAMS)
         queryset = get_bank_settlement_items_queryset(
             settlement_reference=request.query_params.get("settlement_reference"),
             gateway_transaction_id=request.query_params.get("gateway_transaction_id"),

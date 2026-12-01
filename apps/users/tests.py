@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import copy
 import json
+import threading
 import urllib.error
 import urllib.request
 from unittest.mock import patch
@@ -12,11 +13,18 @@ from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import Permission
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
-from django.test import LiveServerTestCase, RequestFactory, TestCase, override_settings
+from django.db import IntegrityError, connections, transaction
+from django.test import (
+    LiveServerTestCase,
+    RequestFactory,
+    TestCase,
+    TransactionTestCase,
+    override_settings,
+)
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.authtoken.models import Token
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.test import APITestCase
 from rest_framework.throttling import SimpleRateThrottle
 
@@ -24,6 +32,7 @@ from apps.users.admin import AuditLogAdmin
 from apps.users.audit_services import record_audit_log
 from apps.users.models import AuditLog, User
 from apps.users.permissions import IsAdminOrFinanceRole
+from apps.users.services import create_finance_user, update_user_profile
 
 
 class UserModelAndAuditLogTests(TestCase):
@@ -476,6 +485,130 @@ class UserManagementAPITests(APITestCase):
         missing_resp = self.client.get(reverse("user-detail-update", args=[99999]))
         self.assertEqual(missing_resp.status_code, status.HTTP_404_NOT_FOUND)
 
+    def test_user_list_validates_query_parameters_strictly(self) -> None:
+        """GET /api/users/ rejects invalid role/is_active values and unsupported params with 400."""
+        self._auth_as(self.admin_token)
+
+        # Valid role (case-insensitive) & boolean formats (true/false/1/0)
+        for valid_query in (
+            {"role": "admin", "is_active": "1"},
+            {"role": "FINANCE", "is_active": "true"},
+            {"is_active": "0"},
+            {"is_active": "false"},
+            {"page": "1"},
+        ):
+            ok_resp = self.client.get(reverse("user-list-create"), valid_query)
+            self.assertEqual(ok_resp.status_code, status.HTTP_200_OK, valid_query)
+
+        # Invalid enum, invalid boolean, blank values, and unknown query params -> 400
+        for bad_query in (
+            {"role": "SUPERADMIN"},
+            {"role": ""},
+            {"role": "   "},
+            {"is_active": "maybe"},
+            {"is_active": "2"},
+            {"is_active": ""},
+            {"email": "finance_existing@example.com"},
+            {"unknown_param": "value"},
+        ):
+            bad_resp = self.client.get(reverse("user-list-create"), bad_query)
+            self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST, bad_query)
+
+    def test_duplicate_username_and_email_on_create_and_patch_and_noop_update(self) -> None:
+        """Duplicate username/email fails with 400; unchanged email PATCH is a clean no-op."""
+        self._auth_as(self.admin_token)
+
+        dup_username = self.client.post(
+            reverse("user-list-create"),
+            {
+                "username": "finance_existing",
+                "email": "brand_new@example.com",
+                "password": "StrongNewPassword#2026",
+            },
+            format="json",
+        )
+        self.assertEqual(dup_username.status_code, status.HTTP_400_BAD_REQUEST)
+
+        other_user = User.objects.create_user(
+            username="finance_other",
+            email="finance_other@example.com",
+            password="OtherPassword#2026",
+        )
+        dup_patch = self.client.patch(
+            reverse("user-detail-update", args=[self.finance_user.id]),
+            {"email": "FINANCE_OTHER@EXAMPLE.COM"},
+            format="json",
+        )
+        self.assertEqual(dup_patch.status_code, status.HTTP_400_BAD_REQUEST)
+        self.finance_user.refresh_from_db()
+        self.assertEqual(self.finance_user.email, "finance_existing@example.com")
+
+        # Same email with mixed case normalizes to same value -> no-op without spurious AuditLog
+        before_count = AuditLog.objects.filter(
+            action="USER_UPDATED",
+            entity_id=str(other_user.id),
+        ).count()
+        noop_patch = self.client.patch(
+            reverse("user-detail-update", args=[other_user.id]),
+            {"email": "FINANCE_OTHER@EXAMPLE.COM"},
+            format="json",
+        )
+        self.assertEqual(noop_patch.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action="USER_UPDATED",
+                entity_id=str(other_user.id),
+            ).count(),
+            before_count,
+        )
+
+    def test_service_layer_validates_models_and_never_masks_unexpected_integrity_errors(self) -> None:
+        """Service calls enforce full_clean, roll back on AuditLog error, and propagate unexpected IntegrityErrors."""
+        with self.assertRaises(DRFValidationError):
+            create_finance_user(
+                acting_admin=self.admin_user,
+                validated_data={
+                    "username": "bad username with spaces",
+                    "email": "valid_user@example.com",
+                    "password": "StrongNewPassword#2026",
+                },
+            )
+        self.assertFalse(User.objects.filter(email="valid_user@example.com").exists())
+
+        with self.assertRaises(DRFValidationError):
+            update_user_profile(
+                acting_admin=self.admin_user,
+                target_user=self.finance_user,
+                validated_data={"email": "not-an-email"},
+            )
+
+        with patch("apps.users.services.record_audit_log", side_effect=RuntimeError("audit write failed")):
+            with self.assertRaisesMessage(RuntimeError, "audit write failed"):
+                create_finance_user(
+                    acting_admin=self.admin_user,
+                    validated_data={
+                        "username": "rolled_back_user",
+                        "email": "rolled_back@example.com",
+                        "password": "StrongNewPassword#2026",
+                    },
+                )
+        self.assertFalse(User.objects.filter(username="rolled_back_user").exists())
+
+        with patch(
+            "apps.users.services.record_audit_log",
+            side_effect=IntegrityError("unrelated integrity failure"),
+        ):
+            with self.assertRaisesMessage(IntegrityError, "unrelated integrity failure"):
+                create_finance_user(
+                    acting_admin=self.admin_user,
+                    validated_data={
+                        "username": "unexpected_ie_user",
+                        "email": "unexpected_ie@example.com",
+                        "password": "StrongNewPassword#2026",
+                    },
+                )
+        self.assertFalse(User.objects.filter(username="unexpected_ie_user").exists())
+
     def test_admin_can_update_permitted_fields_and_blocks_restricted_fields(self) -> None:
         """PATCH allows profile updates with audit log and blocks role/password edits."""
         self._auth_as(self.admin_token)
@@ -845,3 +978,203 @@ class RateLimitingAPITests(APITestCase):
             self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.token_b.key}")
             ok_b = self.client.get(reverse("auth-me"))
             self.assertEqual(ok_b.status_code, status.HTTP_200_OK)
+
+
+@override_settings(
+    SECURE_SSL_REDIRECT=False,
+    SESSION_COOKIE_SECURE=False,
+    CSRF_COOKIE_SECURE=False,
+)
+class UserConcurrencyIntegrityTests(TransactionTestCase):
+    """Verify PostgreSQL unique-constraint race handling and row locking across threads."""
+
+    def setUp(self) -> None:
+        cache.clear()
+        self.admin_user = User.objects.create_superuser(
+            username="conc_admin",
+            email="conc_admin@example.com",
+            password="AdminStrongPassword#2026",
+        )
+
+    def tearDown(self) -> None:
+        connections.close_all()
+        cache.clear()
+
+    def test_concurrent_user_creation_email_and_username_race_returns_validation_error(self) -> None:
+        """Concurrent create_finance_user calls with duplicate email/username allow 1 and raise clean 400."""
+        for label, payloads, expected_field in (
+            (
+                "email",
+                [
+                    {
+                        "username": "race_user_1",
+                        "email": "SharedRace@Example.com",
+                        "password": "RacePassword#2026",
+                    },
+                    {
+                        "username": "race_user_2",
+                        "email": "sharedrace@example.com",
+                        "password": "RacePassword#2026",
+                    },
+                ],
+                "email",
+            ),
+            (
+                "username",
+                [
+                    {
+                        "username": "shared_race_name",
+                        "email": "unique_1@example.com",
+                        "password": "RacePassword#2026",
+                    },
+                    {
+                        "username": "shared_race_name",
+                        "email": "unique_2@example.com",
+                        "password": "RacePassword#2026",
+                    },
+                ],
+                "username",
+            ),
+        ):
+            barrier = threading.Barrier(2)
+            results: list[tuple[str, object]] = []
+            lock = threading.Lock()
+
+            def _worker(data: dict) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    user = create_finance_user(
+                        acting_admin=self.admin_user,
+                        validated_data=data,
+                    )
+                    with lock:
+                        results.append(("ok", user))
+                except DRFValidationError as exc:
+                    with lock:
+                        results.append(("validation_error", exc.detail))
+                except Exception as exc:  # pragma: no cover - captured for failure reporting
+                    with lock:
+                        results.append(("unexpected", exc))
+                finally:
+                    connections.close_all()
+
+            threads = [threading.Thread(target=_worker, args=(payload,)) for payload in payloads]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=15)
+
+            successes = [item for item in results if item[0] == "ok"]
+            val_errors = [item for item in results if item[0] == "validation_error"]
+            unexpected = [item for item in results if item[0] == "unexpected"]
+            self.assertEqual(unexpected, [], f"Unexpected error in {label} race: {unexpected}")
+            self.assertEqual(len(successes), 1, results)
+            self.assertEqual(len(val_errors), 1, results)
+            self.assertIn(expected_field, val_errors[0][1])
+
+        self.assertEqual(
+            User.objects.filter(email="sharedrace@example.com").count(),
+            1,
+        )
+        self.assertEqual(
+            User.objects.filter(username="shared_race_name").count(),
+            1,
+        )
+
+    def test_concurrent_email_updates_handle_unique_constraint_cleanly(self) -> None:
+        """Concurrent PATCH updates assigning two users the same email allow 1 and raise clean 400."""
+        user_1 = User.objects.create_user(
+            username="race_patch_1",
+            email="race_patch_1@example.com",
+            password="PatchPassword#2026",
+        )
+        user_2 = User.objects.create_user(
+            username="race_patch_2",
+            email="race_patch_2@example.com",
+            password="PatchPassword#2026",
+        )
+
+        barrier = threading.Barrier(2)
+        results: list[tuple[str, object]] = []
+        lock = threading.Lock()
+
+        def _worker(target: User) -> None:
+            try:
+                barrier.wait(timeout=5)
+                updated = update_user_profile(
+                    acting_admin=self.admin_user,
+                    target_user=target,
+                    validated_data={"email": "TARGET_SHARED@Example.com"},
+                )
+                with lock:
+                    results.append(("ok", updated.id))
+            except DRFValidationError as exc:
+                with lock:
+                    results.append(("validation_error", exc.detail))
+            except Exception as exc:  # pragma: no cover - captured for failure reporting
+                with lock:
+                    results.append(("unexpected", exc))
+            finally:
+                connections.close_all()
+
+        t1 = threading.Thread(target=_worker, args=(user_1,))
+        t2 = threading.Thread(target=_worker, args=(user_2,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        successes = [item for item in results if item[0] == "ok"]
+        val_errors = [item for item in results if item[0] == "validation_error"]
+        unexpected = [item for item in results if item[0] == "unexpected"]
+        self.assertEqual(unexpected, [], f"Unexpected error: {unexpected}")
+        self.assertEqual(len(successes), 1, results)
+        self.assertEqual(len(val_errors), 1, results)
+        self.assertIn("email", val_errors[0][1])
+        self.assertEqual(User.objects.filter(email="target_shared@example.com").count(), 1)
+        self.assertEqual(AuditLog.objects.filter(action="USER_UPDATED").count(), 1)
+
+    def test_concurrent_updates_to_same_user_serialized_without_lost_changes(self) -> None:
+        """Concurrent profile updates on one user serialize via FOR UPDATE without stale overwrites."""
+        target = User.objects.create_user(
+            username="race_same_user",
+            email="race_same@example.com",
+            password="SameUserPassword#2026",
+            first_name="Initial",
+            last_name="User",
+        )
+        stale_copy = User.objects.get(pk=target.pk)
+
+        barrier = threading.Barrier(2)
+        errors: list[Exception] = []
+        lock = threading.Lock()
+
+        def _worker(user_obj: User, payload: dict) -> None:
+            try:
+                barrier.wait(timeout=5)
+                update_user_profile(
+                    acting_admin=self.admin_user,
+                    target_user=user_obj,
+                    validated_data=payload,
+                )
+            except Exception as exc:  # pragma: no cover - captured for failure reporting
+                with lock:
+                    errors.append(exc)
+            finally:
+                connections.close_all()
+
+        t1 = threading.Thread(target=_worker, args=(target, {"first_name": "UpdatedFirst"}))
+        t2 = threading.Thread(target=_worker, args=(stale_copy, {"last_name": "UpdatedLast"}))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        self.assertEqual(errors, [])
+        target.refresh_from_db()
+        self.assertEqual(target.first_name, "UpdatedFirst")
+        self.assertEqual(target.last_name, "UpdatedLast")
+        self.assertEqual(
+            AuditLog.objects.filter(action="USER_UPDATED", entity_id=str(target.id)).count(),
+            2,
+        )

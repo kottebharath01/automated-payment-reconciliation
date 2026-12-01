@@ -662,14 +662,26 @@ class ImportBatchAPITests(APITestCase):
         uploaders = {item["uploaded_by"]["username"] for item in resp.data["results"]}
         self.assertEqual(uploaders, {"fin_a", "imp_admin"})
 
-        # Filter by source_type and import_status
+        # Filter by source_type and import_status (including case-insensitive normalization)
         filtered = self.client.get(
             reverse("import-batch-list"),
-            {"source_type": "GATEWAY", "import_status": "COMPLETED"},
+            {"source_type": "gateway", "import_status": "completed"},
         )
         self.assertEqual(filtered.status_code, status.HTTP_200_OK)
         self.assertEqual(filtered.data["count"], 1)
         self.assertEqual(filtered.data["results"][0]["id"], self.batch_partial.id)
+
+        # Invalid enum values, blank filters, and unsupported query parameters -> 400
+        for bad_query in (
+            {"source_type": "INVALID"},
+            {"source_type": ""},
+            {"import_status": "DONE"},
+            {"import_status": "   "},
+            {"file_name": "gw_partial.csv"},
+            {"unknown": "1"},
+        ):
+            bad_resp = self.client.get(reverse("import-batch-list"), bad_query)
+            self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST, bad_query)
 
     def test_batch_detail_and_results_summary_all_states(self) -> None:
         """Detail and results endpoints report accurate counts, warnings, and eligibility."""

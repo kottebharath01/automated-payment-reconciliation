@@ -1092,7 +1092,7 @@ class PaymentApiAndIntegrationTests(APITestCase):
         self.assertEqual(eq_res.status_code, status.HTTP_200_OK)
         self.assertEqual(eq_res.data["count"], 1)
 
-        # Invalid filters -> 400
+        # Invalid filters & unsupported query params -> 400
         for bad_query in (
             "?date_from=2026-11-28T10:00:00",  # naive
             "?date_from=2026-11-28",  # date-only
@@ -1104,9 +1104,26 @@ class PaymentApiAndIntegrationTests(APITestCase):
             "?import_batch=abc",
             "?import_batch=0",
             "?order_id=%20",
+            "?gateway_transaction_id=GW-1",
+            "?unknown_param=1",
         ):
             bad_res = self.client.get(f"{self.business_list_url}{bad_query}")
             self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST, bad_query)
+
+        # Unsupported params rejected on gateway list and order lookup endpoints too
+        for bad_gw_query in ("?business_transaction_id=BUS-1", "?unknown_param=1"):
+            self.assertEqual(
+                self.client.get(f"{self.gateway_list_url}{bad_gw_query}").status_code,
+                status.HTTP_400_BAD_REQUEST,
+                bad_gw_query,
+            )
+
+        for bad_order_query in ("?order_id=ORD-DT-1&page=1", "?order_id=ORD-DT-1&currency=INR"):
+            self.assertEqual(
+                self.client.get(f"{self.order_lookup_url}{bad_order_query}").status_code,
+                status.HTTP_400_BAD_REQUEST,
+                bad_order_query,
+            )
 
     def test_import_batch_linkage_mass_assignment_immutability_and_pagination(self) -> None:
         """Verify batch eligibility enforcement, immutability (405), mass assignment (400), and pagination."""
@@ -1743,17 +1760,22 @@ class BankSettlementReadApiTests(APITestCase):
         self.assertEqual(i_res.data["results"][0]["import_batch"]["id"], self.batch.id)
         self.assertEqual(i_res.data["results"][0]["created_by"]["username"], "stl_api_fin")
 
-        # Invalid filters -> 400
+        # Invalid filters & unsupported query params -> 400
         for bad_q in (
             "?date_from=2026-11-29&date_to=2026-11-27",
             "?settlement_date=28-11-2026",
             "?currency=EUR",
             "?import_batch=0",
             "?settlement_reference=%20",
+            "?unknown_param=1",
         ):
             self.assertEqual(self.client.get(f"{list_url}{bad_q}").status_code, status.HTTP_400_BAD_REQUEST)
             self.assertEqual(self.client.get(f"{items_url}{bad_q}").status_code, status.HTTP_400_BAD_REQUEST)
 
+        self.assertEqual(
+            self.client.get(f"{list_url}?gateway_transaction_id=GW-API-STL-1").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
         self.assertEqual(
             self.client.get(f"{items_url}?gateway_transaction_id=%20").status_code,
             status.HTTP_400_BAD_REQUEST,

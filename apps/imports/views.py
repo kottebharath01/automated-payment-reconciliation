@@ -22,6 +22,9 @@ from apps.imports.services import (
 )
 from apps.payments.settlement_services import import_bank_settlements_csv
 from apps.users.permissions import IsAdminOrFinanceRole, IsAdminRole
+from apps.users.validators import validate_allowed_query_params
+
+IMPORT_BATCHES_ALLOWED_QUERY_PARAMS = frozenset({"page", "source_type", "import_status"})
 
 
 class ImportBatchListView(APIView):
@@ -30,6 +33,7 @@ class ImportBatchListView(APIView):
     permission_classes = [IsAdminOrFinanceRole]
 
     def get(self, request: Request) -> Response:
+        validate_allowed_query_params(request, allowed=IMPORT_BATCHES_ALLOWED_QUERY_PARAMS)
         queryset = get_import_batches_queryset(
             source_type=request.query_params.get("source_type"),
             import_status=request.query_params.get("import_status"),

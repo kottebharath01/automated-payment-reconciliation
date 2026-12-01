@@ -19,10 +19,14 @@ from apps.users.serializers import (
 from apps.users.services import (
     authenticate_and_get_token,
     create_finance_user,
+    get_users_queryset,
     logout_user,
     set_user_active_status,
     update_user_profile,
 )
+from apps.users.validators import validate_allowed_query_params
+
+USERS_ALLOWED_QUERY_PARAMS = frozenset({"page", "role", "is_active"})
 
 
 class LoginView(APIView):
@@ -78,19 +82,11 @@ class UserListCreateView(APIView):
     permission_classes = [IsAdminRole]
 
     def get(self, request: Request) -> Response:
-        queryset = User.objects.all().order_by("id")
-
-        role = request.query_params.get("role")
-        if role:
-            queryset = queryset.filter(role=role.strip().upper())
-
-        is_active_param = request.query_params.get("is_active")
-        if is_active_param is not None:
-            normalized = is_active_param.strip().lower()
-            if normalized in ("true", "1"):
-                queryset = queryset.filter(is_active=True)
-            elif normalized in ("false", "0"):
-                queryset = queryset.filter(is_active=False)
+        validate_allowed_query_params(request, allowed=USERS_ALLOWED_QUERY_PARAMS)
+        queryset = get_users_queryset(
+            role=request.query_params.get("role"),
+            is_active=request.query_params.get("is_active"),
+        )
 
         paginator = PageNumberPagination()
         page = paginator.paginate_queryset(queryset, request, view=self)

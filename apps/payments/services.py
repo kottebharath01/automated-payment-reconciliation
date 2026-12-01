@@ -401,12 +401,28 @@ def _filter_transactions_queryset(
         queryset = queryset.filter(payment_status=cleaned_status)
 
     if import_batch_id is not None:
-        cleaned_batch_param = import_batch_id.strip()
-        if not cleaned_batch_param.isdigit() or int(cleaned_batch_param) <= 0:
+        if isinstance(import_batch_id, bool):
             raise ValidationError(
                 {"import_batch": "import_batch must be a positive integer ID."}
             )
-        queryset = queryset.filter(import_batch_id=int(cleaned_batch_param))
+        if isinstance(import_batch_id, int):
+            if import_batch_id <= 0:
+                raise ValidationError(
+                    {"import_batch": "import_batch must be a positive integer ID."}
+                )
+            parsed_batch_id = import_batch_id
+        elif isinstance(import_batch_id, str):
+            cleaned_batch_param = import_batch_id.strip()
+            if not cleaned_batch_param.isdigit() or int(cleaned_batch_param) <= 0:
+                raise ValidationError(
+                    {"import_batch": "import_batch must be a positive integer ID."}
+                )
+            parsed_batch_id = int(cleaned_batch_param)
+        else:
+            raise ValidationError(
+                {"import_batch": "import_batch must be a positive integer ID."}
+            )
+        queryset = queryset.filter(import_batch_id=parsed_batch_id)
 
     parsed_from = None
     if date_from is not None:

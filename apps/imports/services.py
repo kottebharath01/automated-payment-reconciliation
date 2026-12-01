@@ -4,7 +4,7 @@ import logging
 
 from django.db import IntegrityError, transaction
 from rest_framework import status
-from rest_framework.exceptions import APIException
+from rest_framework.exceptions import APIException, ValidationError
 
 from apps.imports.models import ImportBatch
 from apps.users.audit_services import record_audit_log
@@ -209,19 +209,48 @@ def fail_import_batch(
     return batch
 
 
+def _validate_import_enum_filter(
+    raw_value: str,
+    *,
+    field_name: str,
+    allowed_values: list[str],
+) -> str:
+    """Strictly normalize and validate enum query filters on ImportBatch listings."""
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        allowed_display = ", ".join(allowed_values)
+        raise ValidationError({field_name: f"{field_name} must be one of: {allowed_display}."})
+    cleaned = raw_value.strip().upper()
+    if cleaned not in allowed_values:
+        allowed_display = ", ".join(allowed_values)
+        raise ValidationError({field_name: f"{field_name} must be one of: {allowed_display}."})
+    return cleaned
+
+
 def get_import_batches_queryset(
     *,
     source_type: str | None = None,
     import_status: str | None = None,
 ):
-    """Return ImportBatch queryset with uploader preloaded to avoid N+1 queries."""
+    """Return ImportBatch queryset with uploader preloaded and strict enum validation."""
     queryset = ImportBatch.objects.select_related("uploaded_by").order_by(
         "-uploaded_at", "-id"
     )
-    if source_type:
-        queryset = queryset.filter(source_type=source_type.strip().upper())
-    if import_status:
-        queryset = queryset.filter(import_status=import_status.strip().upper())
+    if source_type is not None:
+        queryset = queryset.filter(
+            source_type=_validate_import_enum_filter(
+                source_type,
+                field_name="source_type",
+                allowed_values=ImportBatch.SourceType.values,
+            )
+        )
+    if import_status is not None:
+        queryset = queryset.filter(
+            import_status=_validate_import_enum_filter(
+                import_status,
+                field_name="import_status",
+                allowed_values=ImportBatch.ImportStatus.values,
+            )
+        )
     return queryset
 
 
