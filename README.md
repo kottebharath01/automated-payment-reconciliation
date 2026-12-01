@@ -1,169 +1,222 @@
-# Automated Payment Reconciliation System (V1)
+# Automated Payment Reconciliation System
 
-A modular monolithic Python/Django REST Framework backend for importing Business, Payment Gateway, and Bank Settlement CSV records, reconciling transactions in two stages, managing exceptions, maintaining immutable audit logs, and exposing per-currency (`INR` and `USD`) reports.
+A modular-monolith backend built with **Django 5.2**, **Django REST Framework**, and **PostgreSQL 18** for ingesting payment source records, executing deterministic two-stage financial reconciliation, managing exception workflows, and producing currency-isolated operational and financial reports.
+
+---
+
+## Key Capabilities
+
+- **Role-Based Access & Token Auth:** Custom user model (`users.User`) with `ADMIN` and `FINANCE` roles, DRF `TokenAuthentication` and `SessionAuthentication`, login throttling, token revocation on logout/deactivation, and strict admin-only user lifecycle management.
+- **Controlled Multi-Source Ingestion:**
+  - **Business & Gateway Transactions:** Strict JSON API ingestion (`DecimalSafeJSONParser`) creating immutable order-level payment records (`INR` and `USD`).
+  - **Bank Settlements:** Streaming UTF-8/BOM CSV upload (`max 10 MB`) creating atomic `BankSettlement` headers and `BankSettlementItem` allocations, with partial-failure tracking and duplicate-batch protection.
+- **Deterministic Two-Stage Reconciliation Engine:**
+  - **Stage 1 (Payment):** `BusinessTransaction` vs. `GatewayTransaction` (`order_id` uniqueness, currency equality, exact decimal amount equality, `payment_status` equality).
+  - **Stage 2 (Settlement):** Gateway transactions vs. `BankSettlementItem` / `BankSettlement` (`ORDER_TRANSACTION` per order + `SETTLEMENT_GROSS` header total check).
+  - Advisory locking, frozen 7-list `snapshot_scope`, deterministic `scope_hash` deduplication, explicit rerun support, and historical result preservation.
+- **Exception Resolution Lifecycle:** Row-locked (`SELECT ... FOR UPDATE`) investigation, note updates, resolution, and reopening (`OPEN` -> `INVESTIGATING` -> `RESOLVED` -> `OPEN`), with complete append-only `AuditLog` history.
+- **Currency-Isolated Reporting:** Read-only reconciliation, financial, exception, and import summary endpoints strictly separating `INR` and `USD` without FX conversion or cross-rerun double-counting.
+- **Production Hardening & Admin Stale Recovery:** Fail-closed production security flags, strict query parameter allowlists across all list/report endpoints, and admin stale-recovery endpoints for stuck `PROCESSING` batches or `RUNNING` reconciliation runs.
+
+---
+
+## Documentation Index
+
+- **[System Architecture](docs/architecture.md):** Modular monolith design, database schema (9 domain tables), constraints, immutability, two-stage reconciliation mechanics, locking, and concurrency boundaries.
+- **[API Documentation](docs/api_documentation.md):** Complete reference for all 36 URL routes (41 HTTP route/method operations) across 8 API groups, authentication, strict query allowlists, and error contracts.
+- **[Production Deployment Checklist](docs/deployment_checklist.md):** Environment configuration, PostgreSQL 18 readiness, single-worker `LocMemCache` constraint, WSGI/ASGI requirements, two-stage HSTS rollout, reverse proxy headers, and operational recovery runbooks.
+
+---
 
 ## Technology Stack
 
-- **Language:** Python 3.11
-- **Backend Framework:** Django 5.2 & Django REST Framework 3.18
-- **Database:** PostgreSQL 18 (`psycopg` 3)
-- **Version Control:** Git (`main` branch)
+Verified in `requirements.txt` and `config/settings.py`:
 
-## Project Structure
+| Component | Package / Setting |
+|---|---|
+| Web Framework | `Django==5.2.19` |
+| REST API | `djangorestframework==3.18.3` |
+| Database Driver | `psycopg[binary]==3.3.9` (PostgreSQL 18 target) |
+| Configuration | `python-dotenv==1.2.4` |
+| Coverage Tooling | `coverage==7.17.5` |
+| Timezone | `TIME_ZONE=Asia/Kolkata` (`USE_TZ=True`) |
+| Throttle Cache Backend | Django `LocMemCache` (`MAX_ENTRIES=10000`) |
+
+> **Deployment Note:** `requirements.txt` does not bundle a production WSGI/ASGI server (such as `gunicorn` or `uvicorn`). Additionally, the configured `LocMemCache` throttle cache is per-process and requires running a **single multi-threaded worker process** unless replaced with a shared cache backend (see [docs/deployment_checklist.md](docs/deployment_checklist.md)).
+
+---
+
+## Project Layout
 
 ```text
 payment_reconciliation/
 ├── manage.py
-├── config/
-│   ├── settings.py
-│   ├── urls.py
-│   ├── asgi.py
-│   ├── wsgi.py
-│   └── tests.py
-├── apps/
-│   ├── users/
-│   ├── imports/
-│   ├── payments/
-│   ├── reconciliation/
-│   ├── exceptions/
-│   └── reports/
 ├── requirements.txt
 ├── .env.example
-├── .gitignore
-└── README.md
+├── README.md
+├── docs/
+│   ├── architecture.md
+│   ├── api_documentation.md
+│   └── deployment_checklist.md
+├── config/
+│   ├── asgi.py
+│   ├── settings.py
+│   ├── test_integration.py    # Cross-module end-to-end API integration tests
+│   ├── tests.py               # Health check & production security hardening tests
+│   ├── urls.py                # Root URLconf + /api/health/
+│   └── wsgi.py
+└── apps/
+    ├── users/                 # Custom User, Token Auth, AuditLog, RBAC permissions, validators
+    ├── imports/               # ImportBatch tracking, BANK CSV upload, stale batch recovery
+    ├── payments/              # Immutable Business/Gateway transactions, BankSettlement/Items
+    ├── reconciliation/        # Two-stage matching, snapshot scope, locking, stale run recovery
+    ├── exceptions/            # Exception triage & locked workflow transitions
+    └── reports/               # Currency-isolated aggregation reports
 ```
 
-## Prerequisites
+---
 
-- Python 3.11+
-- PostgreSQL 18+
-- Git
+## Local Development Setup
 
-## Local Installation & Setup
+### Prerequisites
 
-1. Create and activate the virtual environment:
+- Python 3.12+
+- PostgreSQL 18 (running instance with database and user privileges)
 
-```powershell
+### 1. Create Virtual Environment & Install Dependencies
+
+```bash
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+# Windows (PowerShell):
+.venv\Scripts\Activate.ps1
+# Linux / macOS:
+# source .venv/bin/activate
+
 pip install -r requirements.txt
 ```
 
-2. Create the PostgreSQL user and database (run locally as the `postgres` superuser):
+### 2. Configure Environment Variables
 
-```sql
-CREATE USER payment_reconciliation_user WITH PASSWORD 'your_strong_local_password';
-ALTER USER payment_reconciliation_user CREATEDB;
-CREATE DATABASE payment_reconciliation_db OWNER payment_reconciliation_user;
-\c payment_reconciliation_db
-GRANT ALL ON SCHEMA public TO payment_reconciliation_user;
+Copy `.env.example` to `.env` and fill in your local PostgreSQL credentials and development `DJANGO_SECRET_KEY`:
+
+```bash
+cp .env.example .env
 ```
 
-3. Configure environment variables by copying `.env.example` to `.env` and filling in your local `DJANGO_SECRET_KEY` and `DB_PASSWORD`:
+Never commit `.env` or expose real secrets in version control or logs.
 
-```powershell
-Copy-Item .env.example .env
+### 3. Verify Configuration, Migrate, and Create Admin User
+
+```bash
+python manage.py check
+python manage.py migrate
+python manage.py createsuperuser
 ```
 
-4. Run Django system checks (after configuring `.env`):
+### 4. Start Development Server
 
-```powershell
-.\.venv\Scripts\python.exe manage.py check --database default
+```bash
+python manage.py runserver
 ```
 
-5. Apply database migrations and create an initial `ADMIN` superuser:
+Verify health endpoint availability:
 
-```powershell
-.\.venv\Scripts\python.exe manage.py migrate
-.\.venv\Scripts\python.exe manage.py createsuperuser
+```bash
+curl http://127.0.0.1:8000/api/health/
 ```
 
-## Implemented API Endpoints
+Expected response:
 
-### Health & Authentication
-- `GET /api/health/` — Service health check.
-- `POST /api/auth/login/` — Obtain DRF authentication token (`username`, `password`).
-- `POST /api/auth/logout/` — Revoke active authentication token.
-- `GET /api/auth/me/` — Current authenticated user profile and role.
-
-### User Management (`ADMIN` Only)
-- `GET /api/users/` — Paginated user list (supports `?role=` and `?is_active=` filters).
-- `POST /api/users/` — Create a `FINANCE` user.
-- `GET /api/users/<id>/` — Retrieve user details.
-- `PATCH /api/users/<id>/` — Update `email`, `first_name`, or `last_name`.
-- `POST /api/users/<id>/activate/` — Activate a user account.
-- `POST /api/users/<id>/deactivate/` — Deactivate a user account and revoke its token.
-
-### Import Batch Management (`ADMIN` & `FINANCE`)
-- `GET /api/imports/batches/` — Paginated shared import batch list (supports `?source_type=` and `?import_status=` filters).
-- `GET /api/imports/batches/<id>/` — View import batch metadata and uploader details.
-- `GET /api/imports/batches/<id>/results/` — View import counts, warnings, and reconciliation eligibility (`COMPLETED` and `successful_records >= 1`).
-- `POST /api/imports/bank-settlements/` — Upload and ingest a Bank Settlement CSV (`multipart/form-data` with `file`). Uses a two-tier atomic strategy (outer `select_for_update()` batch transaction + inner row validation savepoints) so invalid items do not create orphan headers and unexpected DB/`AuditLog` errors roll back cleanly.
-- `POST /api/imports/batches/<id>/mark-failed/` — **`ADMIN` Only:** Concurrency-safe recovery endpoint for stale `PROCESSING` batches (uses `SET LOCAL lock_timeout` + `select_for_update()`, rejects active locked batches with `HTTP 409`, enforces `>= 5` minute age safeguard, verifies zero linked transactions/settlements, and marks the batch `FAILED` with an `AuditLog` entry so the CSV can be retried).
-
-> **V1 Import & Financial Rules:** Supported currencies are `INR` and `USD` only; CSV files (UTF-8 / UTF-8-BOM) up to a maximum upload size of 10 MB are read and SHA-256 hashed incrementally in 64 KB chunks, with those chunks retained in memory for subsequent CSV processing (bounded in-memory processing, not fully streaming CSV parsing). Monetary amounts are validated with Python `Decimal` (up to 2 decimal places, rejecting `NaN`/`Infinity`). Duplicate `PROCESSING` or `COMPLETED` uploads for the same `(source_type, file_hash)` return `HTTP 409 Conflict`, while `FAILED` imports remain retryable.
-
-### Payment Transaction & Bank Settlement Management (`ADMIN` & `FINANCE`)
-- `GET /api/payments/business-transactions/` — Paginated Business Transactions list (supports `?order_id=`, `?business_transaction_id=`, `?currency=`, `?payment_status=`, `?import_batch=`, `?date_from=`, `?date_to=`).
-- `POST /api/payments/business-transactions/` — Create an immutable Business Transaction (`HTTP 409 Conflict` on duplicate `order_id` or `business_transaction_id`).
-- `GET /api/payments/business-transactions/<id>/` — Retrieve a single Business Transaction.
-- `GET /api/payments/gateway-transactions/` — Paginated Gateway Transactions list (supports `?order_id=`, `?gateway_transaction_id=`, `?currency=`, `?payment_status=`, `?import_batch=`, `?date_from=`, `?date_to=`).
-- `POST /api/payments/gateway-transactions/` — Create an immutable Gateway Transaction (`HTTP 409 Conflict` on duplicate `order_id` or `gateway_transaction_id`).
-- `GET /api/payments/gateway-transactions/<id>/` — Retrieve a single Gateway Transaction.
-- `GET /api/payments/orders/?order_id=<id>` — Case-sensitive side-by-side lookup of Business and Gateway transactions for an order.
-- `GET /api/payments/settlements/` — Paginated Bank Settlement headers list (supports `?settlement_reference=`, `?currency=`, `?settlement_date=`, `?date_from=`, `?date_to=`, `?import_batch=`).
-- `GET /api/payments/settlements/<id>/` — Retrieve a single Bank Settlement with ordered settlement items and computed item sum.
-- `GET /api/payments/settlement-items/` — Paginated Bank Settlement items list (supports `?settlement_reference=`, `?gateway_transaction_id=`, `?currency=`, `?settlement_date=`, `?date_from=`, `?date_to=`, `?import_batch=`).
-
-> **V1 Payment & Settlement Rules:** One Business Transaction and one Gateway Transaction per case-sensitive `order_id`; strictly immutable (`POST`/`GET` only); monetary values validate exact `Decimal` precision (`> 0.00` for transactions, `gross_amount`, and `item_amount`; `>= 0.00` for `fee_amount` and `refund_amount`; signed for `adjustment_amount` and formula-derived `net_amount = gross_amount - fee_amount - refund_amount + adjustment_amount`). Cross-currency `BankSettlementItem` links, `item_amount != gateway_amount`, and `SUM(item_amount) != gross_amount` are preserved at import for Phase 6 reconciliation. Note: raw SQL bypassing the Django ORM/services is not protected against PostgreSQL `NUMERIC(12,2)` rounding.
-
-### Stale Batch Recovery Procedure (Admin Runbook)
-If a database outage interrupts an upload after `ImportBatch` starts in `PROCESSING` and prevents automatic `FAILED` cleanup:
-1. Inspect stuck batches via `GET /api/imports/batches/?import_status=PROCESSING`.
-2. Wait at least `STALE_IMPORT_AGE_MINUTES` (default `5` minutes) after `uploaded_at` so no live upload is in progress.
-3. Call `POST /api/imports/batches/<id>/mark-failed/` as an `ADMIN` user (optionally passing `{"reason": "..."}`). PostgreSQL acquires `FOR UPDATE` with a bounded lock timeout (`HTTP 409` if still locked/active), verifies zero linked financial records, marks the batch `FAILED`, and allows retrying the same CSV cleanly.
-
-### Phase 6: Payment Reconciliation Engine (`ADMIN` & `FINANCE`, except Recovery `ADMIN` Only)
-
-#### Architecture & Workflow
-Reconciliation executes using a two-tier PostgreSQL transaction architecture:
-1. **Trigger Serialization:** Outside any transaction, `trigger_reconciliation()` acquires a fail-fast session-level PostgreSQL advisory lock (`RECONCILIATION_TRIGGER_LOCK_ID`, `RECONCILIATION_LOCK_TIMEOUT_MS = 5000` default) and validates clean autocommit connection preconditions.
-2. **Tier 1 (`REPEATABLE READ` Snapshot):** Captures a canonical snapshot of all eligible `ImportBatch` rows (`COMPLETED` with `successful_records >= 1`) and their exact 7 sorted ID lists (`business_batch_ids`, `gateway_batch_ids`, `bank_batch_ids`, `business_transaction_ids`, `gateway_transaction_ids`, `bank_settlement_ids`, `bank_settlement_item_ids`), hashes them with SHA-256 (`scope_hash`), records partial-import warnings (`failed_records > 0` on eligible bank batches), enforces at most one `RUNNING` run and duplicate-scope protection (`confirm_rerun=true` to re-run), and creates a `RUNNING` `ReconciliationRun` plus `RECONCILIATION_RUN_STARTED` `AuditLog`.
-3. **Tier 2 (`FOR UPDATE` Matching & Persistence):** Locks the `RUNNING` row, deterministically evaluates Stage 1 (`ORDER_TRANSACTION`), Stage 2 (`ORDER_TRANSACTION`), and `SETTLEMENT_GROSS` records in Python `Decimal` (supporting `NUMERIC(18,2)` aggregates up to `9,999,999,999,999,999.99`), bulk-inserts `ReconciliationResult` rows, computes `total_records`, `matched_count`, and `mismatched_count` directly from persisted rows, transitions the run to `COMPLETED`, and records `RECONCILIATION_RUN_COMPLETED` (or safely marks `FAILED` with `RECONCILIATION_RUN_FAILED` on error so the scope can be retried).
-
-#### Reconciliation API Endpoints
-All reconciliation endpoints require authentication (`TokenAuthentication` or `SessionAuthentication`; unauthenticated requests return `HTTP 401`). All paginated list endpoints use `PageNumberPagination` with `PAGE_SIZE = 50`.
-
-- `POST /api/reconciliation/runs/` (**`ADMIN` & `FINANCE`**) — Trigger reconciliation (`{"confirm_rerun": false}` by default; rejects unknown keys, malformed JSON, and non-boolean `confirm_rerun` with `HTTP 400`).
-- `GET /api/reconciliation/runs/` (**`ADMIN` & `FINANCE`**) — Paginated list of runs (supports `?run_status=` and `?is_rerun=`; rejects currency filters with `HTTP 400`).
-- `GET /api/reconciliation/runs/<id>/` (**`ADMIN` & `FINANCE`**) — Retrieve run metadata including `snapshot_scope`.
-- `POST /api/reconciliation/runs/<id>/mark-failed/` (**`ADMIN` Only; `FINANCE` -> `HTTP 403`**) — Concurrency-safe stale `RUNNING` recovery endpoint (optional `{"reason": "..."}`).
-- `GET /api/reconciliation/results/` (**`ADMIN` & `FINANCE`**) — Paginated result list (supports logical `AND` filters: `?reconciliation_run=`, `?record_type=`, `?payment_match_status=`, `?settlement_match_status=`, `?review_status=`, `?order_id=`, `?business_currency=`, `?gateway_currency=`, `?settlement_currency=`, `?has_partial_bank_import_warning=`). Explicit currency filters accept `INR`, `USD`, or literal `NULL`; invalid values and ambiguous `?currency=` return `HTTP 400`.
-- `GET /api/reconciliation/results/<id>/` (**`ADMIN` & `FINANCE`**) — Read-only result detail including linked transaction/settlement summaries and snapshot-scoped `settlement_items` (resolved from `gateway_transaction.settlement_items` for `ORDER_TRANSACTION` or `bank_settlement.items` for `SETTLEMENT_GROSS`).
-
-#### Matching Statuses & Currency Comparison Rules
-- **Record Types:** `ORDER_TRANSACTION`, `SETTLEMENT_GROSS` (`settlement_items` returns `[]` cleanly when `gateway_transaction` or `bank_settlement` is null).
-- **Stage 1 (`payment_match_status`):** `CURRENCY_MISMATCH` > `AMOUNT_MISMATCH` > `STATUS_MISMATCH` > `MATCHED`, plus `MISSING_IN_BUSINESS` and `MISSING_IN_GATEWAY`. Currencies (`INR`/`USD`) must match before payment amounts are compared.
-- **Stage 2 (`settlement_match_status`):** `NOT_CHECKED` when 0 eligible bank batches exist in the snapshot or when Stage 1/gateway status is non-`SUCCESS`; otherwise aggregates snapshot settlement items for each `GatewayTransaction` (`INCLUDED`, `MISSING_FROM_SETTLEMENT`, `SETTLEMENT_AMOUNT_MISMATCH`, `SETTLEMENT_CURRENCY_MISMATCH`).
-- **Settlement Gross (`SETTLEMENT_GROSS`):** Inspects the currency of every linked `GatewayTransaction` inside each `BankSettlement`. Cross-currency items never sum across currencies (`SETTLEMENT_CURRENCY_MISMATCH` with null aggregate sum/diff); same-currency items compare `SUM(item_amount)` against `BankSettlement.gross_amount` (`INCLUDED` or `SETTLEMENT_AMOUNT_MISMATCH`).
-- **Review & Stage Precedence:** `review_status` is `NOT_REQUIRED` when no discrepancies exist or `OPEN` when any mismatch is detected (`comparison_stage` records `PAYMENT` or `SETTLEMENT` when numeric differences apply).
-
-#### Stale Reconciliation Run Recovery (`ADMIN` Runbook)
-If an unexpected worker crash leaves a `ReconciliationRun` stuck in `RUNNING`:
-1. Inspect runs via `GET /api/reconciliation/runs/?run_status=RUNNING`.
-2. Wait at least `STALE_RECONCILIATION_AGE_MINUTES` (default `5` minutes) after `started_at`.
-3. Call `POST /api/reconciliation/runs/<id>/mark-failed/` as `ADMIN` (never acquires Step 3's advisory lock; sets `SET LOCAL lock_timeout = '3000ms'` and `select_for_update()`). If a live Tier 2 transaction holds the row lock, PostgreSQL SQLSTATE `55P03` returns `HTTP 409 Conflict`. Recovery verifies zero `ReconciliationResult` rows exist, transitions the run to `FAILED`, writes one `RECONCILIATION_RUN_FAILED` `AuditLog` (`recovery_mode = ADMIN_STALE_RECOVERY`), and unblocks subsequent triggers.
-
-#### Common Reconciliation HTTP Errors
-- `400 Bad Request` — Empty reconciliation scope (`empty_reconciliation_scope`), malformed JSON/`NaN`, unexpected keys, invalid booleans/statuses, ambiguous `?currency=`, invalid currency filter, or premature recovery (`< 5` minutes).
-- `401 Unauthorized` — Missing/invalid authentication credentials.
-- `403 Forbidden` — Inactive user or non-`ADMIN` attempting `/mark-failed/`.
-- `404 Not Found` — Non-existent run or result ID.
-- `409 Conflict` — Active `RUNNING` run exists, duplicate `COMPLETED` scope without `confirm_rerun=true`, advisory lock timeout, non-`RUNNING` or results-populated run during recovery, or concurrent `55P03` row lock during recovery.
-
-## Running Tests & Coverage
-
-```powershell
-.\.venv\Scripts\coverage.exe run manage.py test
-.\.venv\Scripts\coverage.exe report
+```json
+{"status": "ok", "service": "payment_reconciliation", "version": "v1"}
 ```
+
+---
+
+## Environment Variables Overview
+
+All supported environment variables are templated in `.env.example`:
+
+- **Core Django:** `DJANGO_SECRET_KEY`, `DJANGO_DEBUG`, `DJANGO_ALLOWED_HOSTS`, `TIME_ZONE`
+- **Database:** `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`
+- **Production HTTPS / Cookies / Proxy:** `DJANGO_SECURE_SSL_REDIRECT`, `DJANGO_SESSION_COOKIE_SECURE`, `DJANGO_CSRF_COOKIE_SECURE`, `DJANGO_SECURE_PROXY_SSL_HEADER`, `DJANGO_DRF_NUM_PROXIES`
+- **HSTS Rollout:** `DJANGO_SECURE_HSTS_SECONDS`, `DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS`, `DJANGO_SECURE_HSTS_PRELOAD`
+- **DRF Throttling:** `DRF_THROTTLE_RATE_ANON`, `DRF_THROTTLE_RATE_USER`, `DRF_THROTTLE_RATE_LOGIN`
+
+When `DJANGO_DEBUG=False`, `config/settings.py` enforces non-empty explicit `DJANGO_ALLOWED_HOSTS`, enforces HTTPS/cookie/HSTS parsing rules, disables the DRF Browsable API renderer (forcing `JSONRenderer` only), and requires `DJANGO_SECRET_KEY` without an insecure fallback. See [docs/deployment_checklist.md](docs/deployment_checklist.md) for production requirements.
+
+---
+
+## Authentication & Roles
+
+- **Health Check:** `GET /api/health/` (`AllowAny`, unthrottled).
+- **Token Login:** `POST /api/auth/login/` returns `{"token": "...", "user": {...}}`.
+- **Authenticated Requests:** Pass `Authorization: Token <key>`.
+- **Roles:**
+  - `ADMIN`: Full operational access plus user lifecycle management (`/api/users/*`) and stale-recovery endpoints (`mark-failed`).
+  - `FINANCE`: Operational access across imports, payments, reconciliation, exceptions, and reports; cannot manage users or run admin recovery actions.
+- Only active users (`is_active=True`) with role `ADMIN` or `FINANCE` pass `IsAdminRole` / `IsAdminOrFinanceRole` checks.
+
+---
+
+## API Groups Summary
+
+Full request/response schemas, query allowlists, and HTTP error contracts are documented in [docs/api_documentation.md](docs/api_documentation.md):
+
+| API Group | Base Prefix | Scope |
+|---|---|---|
+| Health | `/api/health/` | Service availability check (`GET`) |
+| Authentication | `/api/auth/` | Login, logout (token deletion), current user profile |
+| Users | `/api/users/` | Admin user CRUD (`FINANCE` creation) & activate/deactivate |
+| Imports | `/api/imports/` | `ImportBatch` inspection, `BANK` CSV upload, stale recovery |
+| Payments | `/api/payments/` | JSON Business/Gateway ingestion, order lookup, settlement inspection |
+| Reconciliation | `/api/reconciliation/` | Two-stage runs, historical results, stale recovery |
+| Exceptions | `/api/exceptions/` | Exception triage, investigation notes, resolve, reopen + audit history |
+| Reports | `/api/reports/` | Reconciliation, financial (`INR`/`USD`), exception, and import summaries |
+
+---
+
+## Core Workflows & Architectural Guarantees
+
+1. **Ingestion:**
+   - Business and Gateway records arrive as validated JSON payloads via `/api/payments/business-transactions/` and `/api/payments/gateway-transactions/`.
+   - Bank settlement payouts arrive via multipart CSV upload to `/api/imports/bank-settlements/` (max `10 MB`, UTF-8/BOM, validated headers, `BANK` source type).
+   - Source financial tables (`business_transactions`, `gateway_transactions`, `bank_settlements`, `bank_settlement_items`) enforce ORM creation-only immutability via `ImmutableSourceModelMixin`.
+2. **Two-Stage Reconciliation:**
+   - `POST /api/reconciliation/runs/` acquires a PostgreSQL transaction advisory lock, captures eligible source IDs into a frozen `snapshot_scope`, checks duplicate `scope_hash` (requiring `confirm_rerun=true` for reruns), executes Stage 1 & Stage 2 matching, and persists immutable historical `ReconciliationResult` rows.
+3. **Exception Workflow & Reporting:**
+   - Any non-`NOT_REQUIRED` `ReconciliationResult` enters exception triage (`OPEN` -> `INVESTIGATING` -> `RESOLVED` -> `OPEN`) using row-level `SELECT ... FOR UPDATE` with PostgreSQL `lock_timeout` protection and mandatory `AuditLog` entries.
+   - Reports aggregate across explicit or latest `COMPLETED` runs and keep `INR` and `USD` strictly isolated.
+
+---
+
+## Running Tests
+
+Ensure PostgreSQL 18 is running and test database creation is permitted for `DB_USER`, then run the full Django test suite:
+
+```bash
+python manage.py test
+```
+
+Targeted modules:
+
+- Cross-module end-to-end integration tests: `python manage.py test config.test_integration`
+- Security & health configuration tests: `python manage.py test config.tests`
+- App-level unit & API tests: `python manage.py test apps.users apps.imports apps.payments apps.reconciliation apps.exceptions apps.reports`
+
+Optional coverage run (after tests pass):
+
+```bash
+coverage run manage.py test
+coverage report
+```
+
+---
+
+## Production Readiness Notes
+
+Before deploying beyond local development:
+
+1. Add and run a dedicated WSGI or ASGI application server (not included in `requirements.txt`).
+2. Keep the application at **1 multi-threaded worker process** while `LocMemCache` is the configured cache backend, or replace `CACHES["default"]` with a shared backend (e.g., Redis) before scaling horizontally.
+3. Follow the two-stage HSTS rollout and reverse-proxy TLS header guidance in [docs/deployment_checklist.md](docs/deployment_checklist.md): start at Stage 1 with `DJANGO_SECURE_HSTS_SECONDS=0` (expecting `security.W004` while verifying HTTPS and proxy setup), then enable HSTS in Stage 2 targeting zero `python manage.py check --deploy` warnings—keeping `DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS=False` unless all affected subdomains support HTTPS and `DJANGO_SECURE_HSTS_PRELOAD=False` unless intentionally meeting preload requirements.
