@@ -98,11 +98,17 @@ DJANGO_SECURE_HSTS_PRELOAD=False
 
 ---
 
-## 5. Reverse Proxy, Static Files & Logging
+## 5. Reverse Proxy, Request Limits, `/admin/` Protection, Static Files & Logging
 
 - [ ] **Reverse Proxy (Nginx / Caddy / ALB):**
   - Terminate TLS at the proxy and strip untrusted incoming `X-Forwarded-Proto` / `X-Forwarded-For` headers before setting trusted proxy values.
-  - Set client upload limit to **at least `10 MB`** (`MAX_CSV_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024`) on `/api/imports/bank-settlements/` so 10 MB bank CSVs are validated consistently by Django rather than truncated unexpectedly, while capping much larger requests at proxy level.
+  - **Application Request Size Enforcement vs. Proxy Body Caps:**
+    - At the application layer, DRF `BoundedJSONParser` and `DecimalSafeJSONParser` enforce `MAX_JSON_BODY_SIZE_BYTES = 1 MB` (`1,048,576` bytes) via bounded chunked stream reads across JSON API endpoints (returning HTTP `400` even on chunked/Token-authenticated requests), while `POST /api/imports/bank-settlements/` (`MultiPartParser`/`FormParser`) enforces the exact `MAX_CSV_UPLOAD_SIZE_BYTES = 10 MB` (`10,485,760` bytes) CSV file limit inside `validate_csv_upload`.
+    - **Multipart Overhead Consideration:** `multipart/form-data` request bodies include boundary delimiters, `Content-Disposition` headers, and form-data framing overhead in addition to the raw CSV file bytes (so a 10 MB CSV upload produces an HTTP request body slightly larger than 10 MB).
+    - **External Reverse-Proxy Configuration (Not Auto-Enforced by Django):** Configure the reverse proxy with a **`1 MB`** body limit on JSON `/api/*` routes, and configure sufficient body-size overhead **above `10 MB`** (for example, `11 MB`–`12 MB`) scoped specifically to `/api/imports/bank-settlements/` so valid 10 MB CSV uploads reach Django without truncation while much larger requests are dropped at the edge. Edge proxy caps complement—and do **not** replace—application-level JSON and CSV validation.
+  - **Django Admin (`/admin/`) Network Hardening (External to Django):**
+    - Within Django, `CustomUserAdmin` restricts `/admin/` user management strictly to active superusers (`is_superuser=True, is_staff=True`) and logs changes to `AuditLog`, while financial and audit `ModelAdmin` classes remain read-only.
+    - **External Network Controls Required:** Because Django does not enforce network ACLs or login throttling on `/admin/login/` (`DRF_THROTTLE_RATE_LOGIN` applies only to `/api/auth/login/`), restrict `/admin/` behind VPN / explicit IP allowlisting and apply reverse-proxy rate limiting on `/admin/login/` (or disable `/admin/` at proxy level if operational admin UI is unused).
 - [ ] **Static Files:**
   - `STATIC_URL="static/"` and `STATIC_ROOT=BASE_DIR / "staticfiles"`.
   - Run `python manage.py collectstatic --noinput` during artifact build if Django static files will be served.

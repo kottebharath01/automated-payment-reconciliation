@@ -1438,3 +1438,78 @@ class BankSettlementConcurrencyAndRecoveryTests(TransactionTestCase):
         failed_logs = AuditLog.objects.filter(action="IMPORT_FAILED", entity_id=str(batch.id))
         self.assertEqual(failed_logs.count(), 1)
         self.assertIn(admin_reason, failed_logs.first().metadata["reason"])
+
+    def test_multipart_csv_retains_10mb_limit_while_mark_failed_enforces_1mb_json_limit(
+        self,
+    ) -> None:
+        """CSV uploads > 1 MB and <= 10 MB still succeed via multipart, while JSON endpoints reject > 1 MB."""
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-LARGE-CSV-1",
+            order_id="ORD-LARGE-CSV-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc),
+            created_by=self.finance,
+        )
+        # Valid row followed by padding rows exceeding 1 MB (approx ~1.2 MB, well under 10 MB)
+        header = (
+            "settlement_reference,settlement_date,currency,gross_amount,fee_amount,"
+            "refund_amount,adjustment_amount,net_amount,gateway_transaction_id,item_amount\n"
+        )
+        valid_row = "STL-LARGE-CSV,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-LARGE-CSV-1,100.00\n"
+        # Repeat invalid-ref rows (only first fails up to MAX_IMPORT_ERROR_DETAILS) or repeat comments?
+        # Wait: valid single settlement + many lightweight rows > 1 MB parses fast; use ~15k 90-byte rows = 1.35 MB
+        # Actually use 1,200 1000-byte blank-error or bad rows -> fast CSV parsing!
+        filler_row = "STL-SKIP," + ("X" * 950) + ",INR,10.00,0.00,0.00,0.00,10.00,MISSING-GW,10.00\n"
+        large_csv_bytes = (header + valid_row + (filler_row * 1200)).encode("utf-8")
+        self.assertGreater(len(large_csv_bytes), settings.MAX_JSON_BODY_SIZE_BYTES)
+        self.assertLess(len(large_csv_bytes), settings.MAX_CSV_UPLOAD_SIZE_BYTES)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        uploaded = SimpleUploadedFile(
+            "over_1mb_valid.csv",
+            large_csv_bytes,
+            content_type="text/csv",
+        )
+        csv_res = self.client.post(
+            reverse("import-bank-settlements"),
+            data={"file": uploaded},
+            format="multipart",
+        )
+        self.assertEqual(csv_res.status_code, status.HTTP_201_CREATED, csv_res.data)
+        self.assertEqual(csv_res.data["successful_records"], 1)
+
+        # Uploading > 10 MB CSV still fails cleanly with HTTP 400
+        too_big_csv = (header + (filler_row * 11500)).encode("utf-8")
+        self.assertGreater(len(too_big_csv), settings.MAX_CSV_UPLOAD_SIZE_BYTES)
+        oversized_csv = SimpleUploadedFile(
+            "over_10mb.csv",
+            too_big_csv,
+            content_type="text/csv",
+        )
+        big_csv_res = self.client.post(
+            reverse("import-bank-settlements"),
+            data={"file": oversized_csv},
+            format="multipart",
+        )
+        self.assertEqual(big_csv_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("10 MB", str(big_csv_res.data))
+
+        # Meanwhile mark-failed JSON endpoint enforces 1 MB limit under TokenAuth
+        stale_batch = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="json_limit_check.csv",
+            file_hash=hashlib.sha256(b"json-limit-check").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+        oversized_json = '{"reason": "' + ("R" * ((1024 * 1024) + 50)) + '"}'
+        mark_res = self.client.post(
+            reverse("import-batch-mark-failed", args=[stale_batch.id]),
+            data=oversized_json,
+            content_type="application/json",
+        )
+        self.assertEqual(mark_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("1 MB", str(mark_res.data))

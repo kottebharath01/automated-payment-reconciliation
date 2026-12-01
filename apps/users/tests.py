@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import copy
+import io
 import json
 import threading
 import urllib.error
@@ -10,9 +11,9 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.admin.sites import AdminSite
-from django.contrib.auth.models import Permission
+from django.contrib.auth.models import Group, Permission
 from django.core.cache import cache
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, connections, transaction
 from django.test import (
     LiveServerTestCase,
@@ -22,13 +23,15 @@ from django.test import (
     override_settings,
 )
 from django.urls import reverse
+from django.utils import timezone as dj_timezone
 from rest_framework import status
 from rest_framework.authtoken.models import Token
-from rest_framework.exceptions import ValidationError as DRFValidationError
+from rest_framework.exceptions import ParseError, ValidationError as DRFValidationError
 from rest_framework.test import APITestCase
 from rest_framework.throttling import SimpleRateThrottle
 
-from apps.users.admin import AuditLogAdmin
+from apps.payments.parsers import BoundedJSONParser
+from apps.users.admin import AuditLogAdmin, CustomUserAdmin
 from apps.users.audit_services import record_audit_log
 from apps.users.models import AuditLog, User
 from apps.users.permissions import IsAdminOrFinanceRole
@@ -1178,3 +1181,440 @@ class UserConcurrencyIntegrityTests(TransactionTestCase):
             AuditLog.objects.filter(action="USER_UPDATED", entity_id=str(target.id)).count(),
             2,
         )
+
+
+@override_settings(
+    SECURE_SSL_REDIRECT=False,
+    SESSION_COOKIE_SECURE=False,
+    CSRF_COOKIE_SECURE=False,
+)
+class DjangoAdminUserSecurityTests(APITestCase):
+    """Verify CustomUserAdmin superuser-only restrictions and transactional AuditLog auditing."""
+
+    def setUp(self) -> None:
+        self.superuser = User.objects.create_superuser(
+            username="sec_superuser",
+            email="sec_super@example.com",
+            password="SuperStrongPassword#2026",
+        )
+        self.normal_admin = User.objects.create_user(
+            username="sec_normal_admin",
+            email="sec_norm_admin@example.com",
+            password="NormAdminPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        self.finance = User.objects.create_user(
+            username="sec_finance",
+            email="sec_finance@example.com",
+            password="FinanceStrongPassword#2026",
+        )
+        self.delegated_staff = User.objects.create_user(
+            username="sec_delegated_staff",
+            email="sec_staff@example.com",
+            password="StaffStrongPassword#2026",
+            role=User.Role.ADMIN,
+            is_staff=True,
+            is_superuser=False,
+        )
+        user_perms = Permission.objects.filter(
+            content_type__app_label="users",
+            content_type__model="user",
+        )
+        self.delegated_staff.user_permissions.add(*user_perms)
+        self.model_admin = CustomUserAdmin(User, AdminSite())
+        self.factory = RequestFactory()
+
+    def test_anonymous_finance_and_normal_admin_cannot_access_user_admin(self) -> None:
+        """Anonymous, FINANCE, and non-staff ADMIN accounts are denied /admin/users/user/."""
+        changelist_url = reverse("admin:users_user_changelist")
+        add_url = reverse("admin:users_user_add")
+        pw_url = reverse("admin:auth_user_password_change", args=[self.superuser.id])
+
+        for url in (changelist_url, add_url, pw_url):
+            anon_res = self.client.get(url)
+            self.assertEqual(anon_res.status_code, status.HTTP_302_FOUND)
+            self.assertIn("/admin/login/", anon_res["Location"])
+
+        for non_staff_user in (self.finance, self.normal_admin):
+            self.client.force_login(non_staff_user)
+            for url in (changelist_url, add_url, pw_url):
+                res = self.client.get(url)
+                self.assertEqual(res.status_code, status.HTTP_302_FOUND)
+                self.assertIn("/admin/login/", res["Location"])
+            req = self.factory.get(changelist_url)
+            req.user = non_staff_user
+            self.assertFalse(self.model_admin.has_module_permission(req))
+            self.assertFalse(self.model_admin.has_view_permission(req, self.finance))
+            self.assertFalse(self.model_admin.has_add_permission(req))
+            self.assertFalse(self.model_admin.has_change_permission(req, self.finance))
+            self.assertFalse(self.model_admin.has_delete_permission(req, self.finance))
+
+    def test_delegated_non_superuser_staff_with_change_user_blocked_from_privilege_and_password_ops(
+        self,
+    ) -> None:
+        """Non-superuser staff with change_user cannot view, edit, escalate, or reset passwords."""
+        self.client.force_login(self.delegated_staff)
+        changelist_url = reverse("admin:users_user_changelist")
+        add_url = reverse("admin:users_user_add")
+        super_change_url = reverse("admin:users_user_change", args=[self.superuser.id])
+        self_change_url = reverse("admin:users_user_change", args=[self.delegated_staff.id])
+        super_pw_url = reverse("admin:auth_user_password_change", args=[self.superuser.id])
+
+        for url in (changelist_url, add_url, super_change_url, self_change_url, super_pw_url):
+            self.assertEqual(self.client.get(url).status_code, status.HTTP_403_FORBIDDEN)
+
+        # Attempt escalation on self, modification of superuser, and superuser password reset
+        escalate_res = self.client.post(
+            self_change_url,
+            {
+                "username": self.delegated_staff.username,
+                "email": self.delegated_staff.email,
+                "role": User.Role.ADMIN,
+                "is_active": "on",
+                "is_staff": "on",
+                "is_superuser": "on",
+            },
+        )
+        self.assertEqual(escalate_res.status_code, status.HTTP_403_FORBIDDEN)
+
+        super_edit_res = self.client.post(
+            super_change_url,
+            {
+                "username": self.superuser.username,
+                "email": self.superuser.email,
+                "role": User.Role.FINANCE,
+                "is_active": "",
+                "is_staff": "",
+                "is_superuser": "",
+            },
+        )
+        self.assertEqual(super_edit_res.status_code, status.HTTP_403_FORBIDDEN)
+
+        pw_reset_res = self.client.post(
+            super_pw_url,
+            {
+                "usable_password": "true",
+                "password1": "HijackPassword#2026",
+                "password2": "HijackPassword#2026",
+            },
+        )
+        self.assertEqual(pw_reset_res.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.delegated_staff.refresh_from_db()
+        self.superuser.refresh_from_db()
+        self.assertFalse(self.delegated_staff.is_superuser)
+        self.assertTrue(self.superuser.is_superuser)
+        self.assertTrue(self.superuser.check_password("SuperStrongPassword#2026"))
+
+        # Defense-in-depth checks at ModelAdmin method layer
+        req = self.factory.post(super_change_url)
+        req.user = self.delegated_staff
+        self.assertEqual(list(self.model_admin.get_queryset(req)), [])
+        self.assertEqual(self.model_admin.get_actions(req), {})
+        readonly = self.model_admin.get_readonly_fields(req, self.superuser)
+        for field in ("is_superuser", "is_staff", "groups", "user_permissions", "role"):
+            self.assertIn(field, readonly)
+        with self.assertRaises(PermissionDenied):
+            self.model_admin.save_model(req, self.delegated_staff, None, True)
+        with self.assertRaises(PermissionDenied):
+            self.model_admin.delete_model(req, self.finance)
+
+    def test_superuser_admin_lifecycle_audited_and_failed_audit_rolls_back_state(self) -> None:
+        """Superuser operations log non-secret before/after AuditLogs; audit failures roll back."""
+        self.client.force_login(self.superuser)
+        group = Group.objects.create(name="ops_review")
+        perm = Permission.objects.get(codename="view_auditlog")
+
+        # 1. Create user via /admin/users/user/add/
+        add_res = self.client.post(
+            reverse("admin:users_user_add"),
+            {
+                "username": "admin_created_u1",
+                "email": "admin_created_u1@example.com",
+                "role": User.Role.FINANCE,
+                "usable_password": "true",
+                "password1": "CreatedStrongPassword#2026",
+                "password2": "CreatedStrongPassword#2026",
+            },
+        )
+        self.assertEqual(add_res.status_code, status.HTTP_302_FOUND)
+        created_user = User.objects.get(username="admin_created_u1")
+        created_log = AuditLog.objects.get(
+            action="USER_ADMIN_CREATED",
+            entity_id=str(created_user.id),
+        )
+        self.assertEqual(created_log.user, self.superuser)
+        self.assertEqual(created_log.metadata["after"]["role"], User.Role.FINANCE)
+        self.assertNotIn("CreatedStrongPassword#2026", str(created_log.metadata))
+        self.assertNotIn("password", created_log.metadata["after"])
+
+        # Issue an API token to verify admin deactivation/password change revokes it
+        Token.objects.create(user=created_user)
+        local_joined = dj_timezone.localtime(created_user.date_joined)
+
+        # 2. Update role, is_staff, is_superuser, and groups via /admin/users/user/<id>/change/
+        change_url = reverse("admin:users_user_change", args=[created_user.id])
+        change_res = self.client.post(
+            change_url,
+            {
+                "username": created_user.username,
+                "email": created_user.email,
+                "first_name": "",
+                "last_name": "",
+                "role": User.Role.ADMIN,
+                "is_active": "on",
+                "is_staff": "on",
+                "is_superuser": "on",
+                "groups": [str(group.id)],
+                "user_permissions": [str(perm.id)],
+                "date_joined_0": local_joined.strftime("%Y-%m-%d"),
+                "date_joined_1": local_joined.strftime("%H:%M:%S"),
+            },
+        )
+        self.assertEqual(change_res.status_code, status.HTTP_302_FOUND)
+        created_user.refresh_from_db()
+        self.assertEqual(created_user.role, User.Role.ADMIN)
+        self.assertTrue(created_user.is_staff)
+        self.assertTrue(created_user.is_superuser)
+        self.assertTrue(created_user.groups.filter(pk=group.pk).exists())
+
+        updated_log = AuditLog.objects.get(
+            action="USER_ADMIN_UPDATED",
+            entity_id=str(created_user.id),
+        )
+        self.assertEqual(updated_log.metadata["before"]["role"], User.Role.FINANCE)
+        self.assertEqual(updated_log.metadata["after"]["role"], User.Role.ADMIN)
+        self.assertFalse(updated_log.metadata["before"]["is_superuser"])
+        self.assertTrue(updated_log.metadata["after"]["is_superuser"])
+
+        perm_log = AuditLog.objects.get(
+            action="USER_ADMIN_PERMISSIONS_UPDATED",
+            entity_id=str(created_user.id),
+        )
+        self.assertEqual(perm_log.metadata["before"]["groups"], [])
+        self.assertEqual(perm_log.metadata["after"]["groups"], ["ops_review"])
+
+        # 3. Password reset via /admin/users/user/<id>/password/ revokes token and omits secrets
+        pw_url = reverse("admin:auth_user_password_change", args=[created_user.id])
+        pw_res = self.client.post(
+            pw_url,
+            {
+                "usable_password": "true",
+                "password1": "ResetStrongPassword#2026",
+                "password2": "ResetStrongPassword#2026",
+            },
+        )
+        self.assertEqual(pw_res.status_code, status.HTTP_302_FOUND)
+        created_user.refresh_from_db()
+        self.assertTrue(created_user.check_password("ResetStrongPassword#2026"))
+        self.assertFalse(Token.objects.filter(user=created_user).exists())
+        pw_log = AuditLog.objects.get(
+            action="USER_ADMIN_PASSWORD_CHANGED",
+            entity_id=str(created_user.id),
+        )
+        self.assertNotIn("ResetStrongPassword#2026", pw_log.description)
+        self.assertNotIn("ResetStrongPassword#2026", str(pw_log.metadata))
+        self.assertTrue(pw_log.metadata["after"]["has_usable_password"])
+
+        # 4. Audit failure rolls back both changeform update AND password reset atomically
+        with patch("apps.users.admin.record_audit_log", side_effect=RuntimeError("audit down")):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    change_url,
+                    {
+                        "username": created_user.username,
+                        "email": created_user.email,
+                        "first_name": "ShouldRollback",
+                        "last_name": "",
+                        "role": User.Role.FINANCE,
+                        "is_active": "on",
+                        "date_joined_0": local_joined.strftime("%Y-%m-%d"),
+                        "date_joined_1": local_joined.strftime("%H:%M:%S"),
+                    },
+                )
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    pw_url,
+                    {
+                        "usable_password": "true",
+                        "password1": "RolledBackPassword#2026",
+                        "password2": "RolledBackPassword#2026",
+                    },
+                )
+
+        created_user.refresh_from_db()
+        self.assertEqual(created_user.first_name, "")
+        self.assertEqual(created_user.role, User.Role.ADMIN)
+        self.assertTrue(created_user.is_superuser)
+        self.assertTrue(created_user.check_password("ResetStrongPassword#2026"))
+        self.assertFalse(created_user.check_password("RolledBackPassword#2026"))
+
+        # 5. Superuser delete via Django Admin creates USER_ADMIN_DELETED AuditLog
+        deleted_id = created_user.id
+        del_res = self.client.post(
+            reverse("admin:users_user_delete", args=[deleted_id]),
+            {"post": "yes"},
+        )
+        self.assertEqual(del_res.status_code, status.HTTP_302_FOUND)
+        self.assertFalse(User.objects.filter(pk=deleted_id).exists())
+        del_log = AuditLog.objects.get(action="USER_ADMIN_DELETED", entity_id=str(deleted_id))
+        self.assertEqual(del_log.metadata["before"]["username"], "admin_created_u1")
+        self.assertIsNone(del_log.metadata["after"])
+
+    def test_superuser_bulk_delete_audited_and_failed_audit_rolls_back(self) -> None:
+        """CustomUserAdmin.delete_queryset audits every deleted user and rolls back on audit error."""
+        self.client.force_login(self.superuser)
+        changelist_url = reverse("admin:users_user_changelist")
+
+        u1 = User.objects.create_user(
+            username="bulk_del_1",
+            email="bulk_del_1@example.com",
+            password="BulkPassword1#2026",
+            role=User.Role.FINANCE,
+        )
+        u2 = User.objects.create_user(
+            username="bulk_del_2",
+            email="bulk_del_2@example.com",
+            password="BulkPassword2#2026",
+            role=User.Role.ADMIN,
+        )
+        u1_id, u2_id = u1.id, u2.id
+
+        res = self.client.post(
+            changelist_url,
+            {
+                "action": "delete_selected",
+                "_selected_action": [str(u1_id), str(u2_id)],
+                "post": "yes",
+            },
+        )
+        self.assertEqual(res.status_code, status.HTTP_302_FOUND)
+        self.assertFalse(User.objects.filter(pk__in=[u1_id, u2_id]).exists())
+
+        for uid, uname, expected_role in (
+            (u1_id, "bulk_del_1", User.Role.FINANCE),
+            (u2_id, "bulk_del_2", User.Role.ADMIN),
+        ):
+            log = AuditLog.objects.get(action="USER_ADMIN_DELETED", entity_id=str(uid))
+            self.assertEqual(log.user, self.superuser)
+            self.assertEqual(log.metadata["before"]["username"], uname)
+            self.assertEqual(log.metadata["before"]["role"], expected_role)
+            self.assertIsNone(log.metadata["after"])
+            self.assertNotIn("password", log.metadata["before"])
+            self.assertNotIn("BulkPassword", str(log.metadata))
+            self.assertNotIn("BulkPassword", log.description)
+
+        # Simulated audit failure mid-bulk-delete rolls back entire bulk deletion atomically
+        rb1 = User.objects.create_user(
+            username="bulk_rb_1",
+            email="bulk_rb_1@example.com",
+            password="BulkRollback1#2026",
+        )
+        rb2 = User.objects.create_user(
+            username="bulk_rb_2",
+            email="bulk_rb_2@example.com",
+            password="BulkRollback2#2026",
+        )
+        ok_log = AuditLog(action="TEMP")
+        with patch(
+            "apps.users.admin.record_audit_log",
+            side_effect=[ok_log, RuntimeError("bulk audit failure")],
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    changelist_url,
+                    {
+                        "action": "delete_selected",
+                        "_selected_action": [str(rb1.id), str(rb2.id)],
+                        "post": "yes",
+                    },
+                )
+
+        self.assertEqual(User.objects.filter(pk__in=[rb1.id, rb2.id]).count(), 2)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action="USER_ADMIN_DELETED",
+                entity_id__in=[str(rb1.id), str(rb2.id)],
+            ).count(),
+            0,
+        )
+
+
+@override_settings(
+    SECURE_SSL_REDIRECT=False,
+    SESSION_COOKIE_SECURE=False,
+    CSRF_COOKIE_SECURE=False,
+)
+class BoundedJSONParserUsersTests(APITestCase):
+    """Verify BoundedJSONParser enforces the 1 MB limit across standard JSON endpoints."""
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_superuser(
+            username="json_bound_admin",
+            email="json_bound_admin@example.com",
+            password="AdminStrongPassword#2026",
+        )
+        self.admin_token = Token.objects.create(user=self.admin)
+
+    def test_standard_json_endpoints_enforce_1mb_limit_with_token_auth_and_chunked_streams(
+        self,
+    ) -> None:
+        """JSON <= 1 MB succeeds under TokenAuth; > 1 MB fails cleanly with HTTP 400."""
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+        users_url = reverse("user-list-create")
+
+        # Valid JSON just below 1 MB succeeds (padded with valid JSON whitespace)
+        base_payload = (
+            '{"username": "under_1mb_fin", '
+            '"email": "under_1mb_fin@example.com", '
+            '"password": "StrongFinancePassword#2026"}'
+        )
+        pad_len = (900 * 1024) - len(base_payload)
+        under_limit_body = base_payload[:-1] + (" " * pad_len) + "}"
+        res_ok = self.client.post(users_url, data=under_limit_body, content_type="application/json")
+        self.assertEqual(res_ok.status_code, status.HTTP_201_CREATED, res_ok.data)
+
+        # Over 1 MB JSON payload using TokenAuthentication returns controlled 400 without bypassing
+        oversized_pad = "a" * ((1024 * 1024) + 100)
+        over_limit_body = (
+            '{"username": "over_1mb_fin", '
+            '"email": "over_1mb_fin@example.com", '
+            '"password": "StrongFinancePassword#2026", '
+            f'"first_name": "{oversized_pad}"'
+            "}"
+        )
+        res_big = self.client.post(users_url, data=over_limit_body, content_type="application/json")
+        self.assertEqual(res_big.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("1 MB", str(res_big.data))
+        self.assertFalse(User.objects.filter(username="over_1mb_fin").exists())
+
+        # Verify bounded chunked stream reading works even when Content-Length is absent
+        parser = BoundedJSONParser()
+        over_bytes = over_limit_body.encode("utf-8")
+        stream = io.BytesIO(over_bytes)
+        req = RequestFactory().post(users_url, data=b"", content_type="application/json")
+        req.META.pop("CONTENT_LENGTH", None)
+        with self.assertRaises(ParseError):
+            parser.parse(stream, parser_context={"request": req})
+        # Last chunk reads at most remaining + 1 bytes (= MAX_JSON_BODY_SIZE_BYTES + 1 total)
+        self.assertLessEqual(stream.tell(), settings.MAX_JSON_BODY_SIZE_BYTES + 1)
+
+        # Stream without size-accepting read(size) is rejected safely with ParseError
+        class _UnboundedStream:
+            called = False
+
+            def read(self) -> bytes:
+                self.called = True
+                return b"{}"
+
+        unbounded_stream = _UnboundedStream()
+        with self.assertRaises(ParseError):
+            parser.parse(unbounded_stream, parser_context={"request": req})
+        self.assertFalse(unbounded_stream.called)
+        # Normal login route also blocks > 1 MB JSON
+        login_res = self.client.post(
+            reverse("auth-login"),
+            data=over_limit_body,
+            content_type="application/json",
+        )
+        self.assertEqual(login_res.status_code, status.HTTP_400_BAD_REQUEST)

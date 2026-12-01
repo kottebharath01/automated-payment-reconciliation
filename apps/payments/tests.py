@@ -1,20 +1,22 @@
 """Automated tests for Phase 4 Business & Gateway Payment Transaction Management."""
 
 import hashlib
+import io
 import json
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.admin.sites import AdminSite
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, models as dj_models, transaction
 from django.db.models.deletion import ProtectedError
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.authtoken.models import Token
-from rest_framework.exceptions import ValidationError as DRFValidationError
+from rest_framework.exceptions import ParseError, ValidationError as DRFValidationError
 from rest_framework.test import APITestCase
 
 from apps.imports.models import ImportBatch
@@ -31,6 +33,7 @@ from apps.payments.models import (
     GatewayTransaction,
     ImmutableSourceRecordError,
 )
+from apps.payments.parsers import DecimalSafeJSONParser
 from apps.payments.services import (
     BUSINESS_UNIQUE_CONSTRAINTS,
     DuplicateTransactionError,
@@ -2117,3 +2120,114 @@ class SourceRecordImmutabilityTests(TestCase):
         self.assertEqual(GatewayTransaction.objects.count(), 2)
         self.assertEqual(BankSettlement.objects.count(), 1)
         self.assertEqual(BankSettlementItem.objects.count(), 1)
+
+
+@override_settings(
+    SECURE_SSL_REDIRECT=False,
+    SESSION_COOKIE_SECURE=False,
+    CSRF_COOKIE_SECURE=False,
+)
+class DecimalSafeJSONParserSizeSecurityTests(APITestCase):
+    """Verify DecimalSafeJSONParser enforces 1 MB body caps while preserving decimal/NaN checks."""
+
+    def setUp(self) -> None:
+        self.finance = User.objects.create_user(
+            username="parser_sec_fin",
+            email="parser_sec_fin@example.com",
+            password="FinanceStrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.fin_token = Token.objects.create(user=self.finance)
+        self.business_url = reverse("business-transaction-list-create")
+
+    def test_decimal_safe_parser_enforces_1mb_limit_with_token_auth_and_preserves_precision(
+        self,
+    ) -> None:
+        """Accept <= 1 MB valid Decimal JSON, reject > 1 MB (chunked & Content-Length), preserve NaN/Inf."""
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+
+        # 1. Under 1 MB (~950 KB with whitespace) accepted and decimal precision preserved
+        base = (
+            '{"business_transaction_id": "BUS-SIZE-OK", '
+            '"order_id": "ORD-SIZE-OK", '
+            '"amount": 10.500, '
+            '"currency": "INR", '
+            '"payment_status": "SUCCESS", '
+            '"transaction_date": "2026-11-28T10:15:00+05:30"}'
+        )
+        pad = " " * ((950 * 1024) - len(base))
+        under_body = base[:-1] + pad + "}"
+        ok_res = self.client.post(self.business_url, data=under_body, content_type="application/json")
+        self.assertEqual(ok_res.status_code, status.HTTP_201_CREATED, ok_res.data)
+        self.assertEqual(ok_res.data["amount"], "10.50")
+
+        # 2. Over 1 MB with TokenAuth rejected with HTTP 400 and persists nothing
+        huge_id = "X" * ((1024 * 1024) + 100)
+        over_body = (
+            f'{{"business_transaction_id": "{huge_id}", '
+            '"order_id": "ORD-SIZE-BIG", '
+            '"amount": 25.00, '
+            '"currency": "INR", '
+            '"payment_status": "SUCCESS", '
+            '"transaction_date": "2026-11-28T10:15:00+05:30"}'
+        )
+        big_res = self.client.post(self.business_url, data=over_body, content_type="application/json")
+        self.assertEqual(big_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("1 MB", str(big_res.data))
+        self.assertFalse(BusinessTransaction.objects.filter(order_id="ORD-SIZE-BIG").exists())
+
+        # 3. Direct chunked stream without Content-Length stops strictly at <= max_bytes + 1
+        parser = DecimalSafeJSONParser()
+        five_mb = b'{"x":"' + (b"a" * (5 * 1024 * 1024)) + b'"}'
+
+        class _SpyBoundedStream:
+            def __init__(self, payload: bytes) -> None:
+                self._buf = io.BytesIO(payload)
+                self.read_args: list[int] = []
+
+            def read(self, size: int) -> bytes:
+                self.read_args.append(size)
+                return self._buf.read(size)
+
+        spy_stream = _SpyBoundedStream(five_mb)
+        req = RequestFactory().post(self.business_url, data=b"", content_type="application/json")
+        req.META.pop("CONTENT_LENGTH", None)
+        with self.assertRaises(ParseError):
+            parser.parse(spy_stream, parser_context={"request": req})
+        self.assertTrue(spy_stream.read_args)
+        self.assertTrue(all(isinstance(arg, int) and arg > 0 for arg in spy_stream.read_args))
+        self.assertLessEqual(sum(spy_stream.read_args), settings.MAX_JSON_BODY_SIZE_BYTES + 1)
+        self.assertEqual(spy_stream._buf.tell(), settings.MAX_JSON_BODY_SIZE_BYTES + 1)
+
+        # 3b. Unbounded-only stream (read() taking 0 args) is rejected cleanly with ParseError
+        class _UnboundedOnlyStream:
+            def __init__(self) -> None:
+                self.unbounded_called = False
+
+            def read(self) -> bytes:
+                self.unbounded_called = True
+                return b"{}"
+
+        bad_stream = _UnboundedOnlyStream()
+        with self.assertRaises(ParseError):
+            parser.parse(bad_stream, parser_context={"request": req})
+        self.assertFalse(bad_stream.unbounded_called)
+
+        class _NoReadStream:
+            pass
+
+        with self.assertRaises(ParseError):
+            parser.parse(_NoReadStream(), parser_context={"request": req})
+
+        # 4. NaN / Infinity / -Infinity and >2 decimal precision still fail cleanly with 400
+        for bad_num in ("NaN", "Infinity", "-Infinity", "12.345"):
+            bad_body = (
+                '{"business_transaction_id": "BUS-NAN-1", '
+                '"order_id": "ORD-NAN-1", '
+                f'"amount": {bad_num}, '
+                '"currency": "INR", '
+                '"payment_status": "SUCCESS", '
+                '"transaction_date": "2026-11-28T10:15:00+05:30"}'
+            )
+            bad_res = self.client.post(self.business_url, data=bad_body, content_type="application/json")
+            self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST)

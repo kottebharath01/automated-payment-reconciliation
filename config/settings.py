@@ -205,6 +205,11 @@ REST_FRAMEWORK = {
         "rest_framework.authentication.TokenAuthentication",
         "rest_framework.authentication.SessionAuthentication",
     ],
+    "DEFAULT_PARSER_CLASSES": [
+        "apps.payments.parsers.BoundedJSONParser",
+        "rest_framework.parsers.FormParser",
+        "rest_framework.parsers.MultiPartParser",
+    ],
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
     ],
@@ -237,6 +242,7 @@ if not DEBUG:
 
 # Domain constants for V1
 ALLOWED_CURRENCIES = ("INR", "USD")
+MAX_JSON_BODY_SIZE_BYTES = 1 * 1024 * 1024  # 1 MB
 MAX_CSV_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_IMPORT_ERROR_DETAILS = 20
 

@@ -3,7 +3,7 @@
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.pagination import PageNumberPagination
-from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -20,6 +20,7 @@ from apps.imports.services import (
     build_batch_result_summary,
     get_import_batches_queryset,
 )
+from apps.payments.parsers import BoundedJSONParser
 from apps.payments.settlement_services import import_bank_settlements_csv
 from apps.users.permissions import IsAdminOrFinanceRole, IsAdminRole
 from apps.users.validators import validate_allowed_query_params
@@ -97,7 +98,7 @@ class ImportBatchMarkFailedView(APIView):
     """Concurrency-safe ADMIN-only recovery endpoint for stale PROCESSING batches."""
 
     permission_classes = [IsAdminRole]
-    parser_classes = [JSONParser]
+    parser_classes = [BoundedJSONParser]
 
     def post(self, request: Request, pk: int) -> Response:
         serializer = MarkImportBatchFailedSerializer(data=request.data or {})
