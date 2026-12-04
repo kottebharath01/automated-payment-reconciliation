@@ -2,6 +2,7 @@
 
 import hashlib
 import threading
+import traceback
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import patch
@@ -893,20 +894,53 @@ class ReconciliationPrecisionAndValidatorTests(TestCase):
             ).full_clean()
 
 
-def _count_held_reconciliation_advisory_locks(conn, lock_id: int = RECONCILIATION_TRIGGER_LOCK_ID) -> int:
-    """Inspect PostgreSQL pg_locks to verify whether the session advisory lock is currently held."""
+def _get_backend_pid(conn) -> int:
+    """Return the PostgreSQL backend PID for an active Django database connection."""
     with conn.cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT COUNT(*)
-            FROM pg_locks
-            WHERE locktype = 'advisory'
-              AND granted = true
-              AND objsubid = 1
-              AND ((classid::bigint << 32) | (objid::bigint & x'ffffffff'::bigint)) = %s
-            """,
-            [lock_id],
-        )
+        cursor.execute("SELECT pg_backend_pid()")
+        return int(cursor.fetchone()[0])
+
+
+def _count_held_reconciliation_advisory_locks(
+    conn,
+    lock_id: int = RECONCILIATION_TRIGGER_LOCK_ID,
+    *,
+    backend_pid: int | None = None,
+    backend_pids: list[int] | tuple[int, ...] | set[int] | None = None,
+    current_backend_only: bool = True,
+) -> int:
+    """
+    Inspect PostgreSQL pg_locks in the current test database for held advisory locks.
+
+    By default (`current_backend_only=True`), counts only locks held by `conn`'s active
+    PostgreSQL backend PID (`pg_backend_pid()`). Pass `backend_pid` or `backend_pids` to check
+    specific closed/worker backend PIDs, or `current_backend_only=False` for database-wide checks.
+    """
+    sql = """
+        SELECT COUNT(*)
+        FROM pg_locks
+        WHERE locktype = 'advisory'
+          AND granted = true
+          AND objsubid = 1
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND ((classid::bigint << 32) | (objid::bigint & x'ffffffff'::bigint)) = %s
+    """
+    params: list[object] = [lock_id]
+
+    if backend_pids is not None:
+        pid_list = [int(pid) for pid in backend_pids]
+        if not pid_list:
+            return 0
+        sql += " AND pid = ANY(%s)"
+        params.append(pid_list)
+    elif backend_pid is not None:
+        sql += " AND pid = %s"
+        params.append(int(backend_pid))
+    elif current_backend_only:
+        sql += " AND pid = pg_backend_pid()"
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql, params)
         return int(cursor.fetchone()[0])
 
 
@@ -952,11 +986,15 @@ class ReconciliationPreconditionAndAdvisoryLockTests(TransactionTestCase):
 
         # Contention from separate PostgreSQL connection triggers fail-fast timeout
         second_conn = connections.create_connection("default")
+        second_pid = None
         try:
             second_conn.ensure_connection()
+            second_pid = _get_backend_pid(second_conn)
             with second_conn.cursor() as cursor:
                 cursor.execute("SELECT pg_try_advisory_lock(%s)", [RECONCILIATION_TRIGGER_LOCK_ID])
                 self.assertTrue(bool(cursor.fetchone()[0]))
+            self.assertEqual(_count_held_reconciliation_advisory_locks(connection, backend_pid=second_pid), 1)
+            self.assertEqual(_count_held_reconciliation_advisory_locks(connection), 0)
 
             with self.assertRaises(ReconciliationLockTimeoutError):
                 with reconciliation_advisory_lock(timeout_ms=150):
@@ -964,6 +1002,7 @@ class ReconciliationPreconditionAndAdvisoryLockTests(TransactionTestCase):
         finally:
             second_conn.close()
 
+        self.assertEqual(_count_held_reconciliation_advisory_locks(connection, backend_pid=second_pid), 0)
         self.assertEqual(_count_held_reconciliation_advisory_locks(connection), 0)
 
         # Simulated unlock exception closes connection so PostgreSQL destroys the session lock
@@ -994,9 +1033,10 @@ class ReconciliationPreconditionAndAdvisoryLockTests(TransactionTestCase):
             side_effect=lambda *a, **kw: _FailingUnlockCursor(original_cursor(*a, **kw)),
         ):
             with reconciliation_advisory_lock(timeout_ms=500):
-                pass
+                closed_pid = _get_backend_pid(connection)
         self.assertIsNone(connection.connection)
         connection.ensure_connection()
+        self.assertEqual(_count_held_reconciliation_advisory_locks(connection, backend_pid=closed_pid), 0)
         self.assertEqual(_count_held_reconciliation_advisory_locks(connection), 0)
 
 
@@ -1874,16 +1914,147 @@ class ReconciliationServiceIntegrationAndConcurrencyTests(TransactionTestCase):
                 trigger_reconciliation(user=self.user, confirm_rerun=True)
         self.assertEqual(_count_held_reconciliation_advisory_locks(connection), 0)
 
-    @override_settings(RECONCILIATION_LOCK_TIMEOUT_MS=5000)
+    @override_settings(RECONCILIATION_LOCK_TIMEOUT_MS=15000)
     def test_concurrent_duplicate_scope_race_with_confirm_rerun_false_and_true(self) -> None:
         """
         Reproduce exact concurrent COMPLETED-scope race across two PostgreSQL connections:
         - Request A starts and pauses mid-Tier 2 before completing.
-        - Request B arrives while A is completing (waits outside any snapshot on advisory lock).
+        - Request B arrives while A holds the advisory lock and observes live lock contention.
         - After A commits COMPLETED and unlocks, B takes a fresh REPEATABLE READ snapshot:
           - confirm_rerun=False -> B raises DuplicateReconciliationScopeError (HTTP 409).
           - confirm_rerun=True  -> B creates a new COMPLETED run with is_rerun=True.
         """
+        from apps.reconciliation import services as recon_services
+
+        remote_event_timeout = 20.0
+        worker_join_timeout = 25.0
+        orig_bulk_create = ReconciliationResult.objects.bulk_create
+        db_wrapper_cls = type(connections["default"])
+        orig_db_cursor = db_wrapper_cls.cursor
+
+        def _format_outcome(label: str, outcome: dict[str, object]) -> str:
+            if "error" in outcome:
+                return f"{label} raised {outcome['error']!r}:\n{outcome.get('traceback', '')}"
+            run_obj = outcome.get("run")
+            return f"{label} outcome run={getattr(run_obj, 'id', run_obj)!r}"
+
+        def _run_concurrent_race(confirm_rerun_b: bool) -> tuple[dict[str, object], dict[str, object], list[int]]:
+            a_paused_in_tier2 = threading.Event()
+            b_saw_lock_contention = threading.Event()
+            release_a = threading.Event()
+            worker_idents: dict[str, int] = {}
+            worker_pids: dict[str, int] = {}
+            a_outcome: dict[str, object] = {}
+            b_outcome: dict[str, object] = {}
+
+            def pausing_bulk_create(objs, **kwargs):
+                if threading.get_ident() == worker_idents.get("a") and not a_paused_in_tier2.is_set():
+                    a_paused_in_tier2.set()
+                    if not release_a.wait(timeout=remote_event_timeout):
+                        raise TimeoutError("Worker A timed out waiting for test release signal in Tier 2.")
+                return orig_bulk_create(objs, **kwargs)
+
+            class _TryLockObserveCursor:
+                """Observe Worker B's pg_try_advisory_lock poll to confirm live lock contention."""
+
+                def __init__(self, inner_cursor):
+                    self._inner = inner_cursor
+                    self._watching_try_lock = False
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._inner.__exit__(exc_type, exc, tb)
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+                def execute(self, sql, params=None):
+                    self._watching_try_lock = isinstance(sql, str) and "pg_try_advisory_lock" in sql
+                    return self._inner.execute(sql, params)
+
+                def fetchone(self):
+                    row = self._inner.fetchone()
+                    if self._watching_try_lock:
+                        self._watching_try_lock = False
+                        if not (row and row[0]):
+                            b_saw_lock_contention.set()
+                    return row
+
+            def wrapped_cursor(db_conn):
+                cursor = orig_db_cursor(db_conn)
+                if threading.get_ident() == worker_idents.get("b"):
+                    return _TryLockObserveCursor(cursor)
+                return cursor
+
+            def run_a() -> None:
+                worker_idents["a"] = threading.get_ident()
+                try:
+                    a_outcome["run"] = trigger_reconciliation(user=self.user, confirm_rerun=False)
+                except Exception as exc:
+                    a_outcome["error"] = exc
+                    a_outcome["traceback"] = traceback.format_exc()
+                finally:
+                    if connection.connection is not None:
+                        worker_pids["a"] = _get_backend_pid(connection)
+                    connections.close_all()
+
+            def run_b() -> None:
+                worker_idents["b"] = threading.get_ident()
+                try:
+                    b_outcome["run"] = trigger_reconciliation(user=self.user, confirm_rerun=confirm_rerun_b)
+                except Exception as exc:
+                    b_outcome["error"] = exc
+                    b_outcome["traceback"] = traceback.format_exc()
+                finally:
+                    if connection.connection is not None:
+                        worker_pids["b"] = _get_backend_pid(connection)
+                    connections.close_all()
+
+            t_a = threading.Thread(target=run_a, name="recon-race-worker-a")
+            t_b = threading.Thread(target=run_b, name="recon-race-worker-b")
+
+            with (
+                patch.object(
+                    recon_services.ReconciliationResult.objects,
+                    "bulk_create",
+                    side_effect=pausing_bulk_create,
+                ),
+                patch.object(db_wrapper_cls, "cursor", new=wrapped_cursor),
+            ):
+                try:
+                    t_a.start()
+                    self.assertTrue(
+                        a_paused_in_tier2.wait(timeout=remote_event_timeout),
+                        f"Worker A did not pause in Tier 2 within {remote_event_timeout}s. "
+                        f"{_format_outcome('Worker A', a_outcome)}",
+                    )
+
+                    t_b.start()
+                    self.assertTrue(
+                        b_saw_lock_contention.wait(timeout=remote_event_timeout),
+                        f"Worker B did not observe advisory-lock contention within {remote_event_timeout}s. "
+                        f"{_format_outcome('Worker B', b_outcome)}",
+                    )
+
+                    release_a.set()
+                    t_a.join(timeout=worker_join_timeout)
+                    t_b.join(timeout=worker_join_timeout)
+                    self.assertFalse(t_a.is_alive(), "Worker A remained alive after join timeout.")
+                    self.assertFalse(t_b.is_alive(), "Worker B remained alive after join timeout.")
+                finally:
+                    release_a.set()
+                    if t_a.ident is not None:
+                        t_a.join(timeout=worker_join_timeout)
+                    if t_b.ident is not None:
+                        t_b.join(timeout=worker_join_timeout)
+                    self.assertFalse(t_a.is_alive(), "Worker A remained alive during teardown cleanup.")
+                    self.assertFalse(t_b.is_alive(), "Worker B remained alive during teardown cleanup.")
+
+            return a_outcome, b_outcome, list(worker_pids.values())
+
         BusinessTransaction.objects.create(
             business_transaction_id="BUS-RACE-1",
             order_id="ORD-RACE-1",
@@ -1895,66 +2066,17 @@ class ReconciliationServiceIntegrationAndConcurrencyTests(TransactionTestCase):
         )
 
         # Scenario 1: confirm_rerun=False on concurrent Request B
-        a_paused_in_tier2 = threading.Event()
-        release_a = threading.Event()
-        from apps.reconciliation import services as recon_services
-
-        orig_bulk_create = ReconciliationResult.objects.bulk_create
-        patch_once_lock = threading.Lock()
-        did_pause = {"flag": False}
-
-        def pausing_bulk_create(objs, **kwargs):
-            with patch_once_lock:
-                should_pause = not did_pause["flag"]
-                did_pause["flag"] = True
-            if should_pause:
-                a_paused_in_tier2.set()
-                release_a.wait(timeout=5.0)
-            return orig_bulk_create(objs, **kwargs)
-
-        b_outcome: dict[str, object] = {}
-
-        def run_b(confirm_rerun: bool) -> None:
-            try:
-                b_outcome["run"] = trigger_reconciliation(user=self.user, confirm_rerun=confirm_rerun)
-            except Exception as exc:
-                b_outcome["error"] = exc
-            finally:
-                connections.close_all()
-
-        with patch.object(
-            recon_services.ReconciliationResult.objects,
-            "bulk_create",
-            side_effect=pausing_bulk_create,
-        ):
-            t_b = threading.Thread(target=run_b, args=(False,))
-            # Run A in main thread? Better: start A in thread 1, B in thread 2!
-            a_outcome: dict[str, object] = {}
-
-            def run_a() -> None:
-                try:
-                    a_outcome["run"] = trigger_reconciliation(user=self.user, confirm_rerun=False)
-                except Exception as exc:
-                    a_outcome["error"] = exc
-                finally:
-                    connections.close_all()
-
-            t_a = threading.Thread(target=run_a)
-            t_a.start()
-            self.assertTrue(a_paused_in_tier2.wait(timeout=5.0))
-
-            t_b.start()
-            # Give Thread B a moment to reach pg_try_advisory_lock wait while A is paused
-            threading.Event().wait(0.2)
-            release_a.set()
-
-            t_a.join(timeout=10.0)
-            t_b.join(timeout=10.0)
-
-        self.assertIn("run", a_outcome)
-        self.assertIsInstance(b_outcome.get("error"), DuplicateReconciliationScopeError)
+        a_outcome, b_outcome, worker_pids1 = _run_concurrent_race(confirm_rerun_b=False)
+        self.assertIn("run", a_outcome, _format_outcome("Worker A", a_outcome))
+        self.assertIsInstance(
+            b_outcome.get("error"),
+            DuplicateReconciliationScopeError,
+            _format_outcome("Worker B", b_outcome),
+        )
         self.assertEqual(ReconciliationRun.objects.filter(run_status="COMPLETED").count(), 1)
-        self.assertEqual(_count_held_reconciliation_advisory_locks(connection), 0)
+        self.assertEqual(len(worker_pids1), 2)
+        self.assertEqual(_count_held_reconciliation_advisory_locks(connection, backend_pids=worker_pids1), 0)
+        self.assertEqual(_count_held_reconciliation_advisory_locks(connection, current_backend_only=False), 0)
 
         # Scenario 2: confirm_rerun=True on concurrent Request B while a fresh Run A completes
         BusinessTransaction.objects.create(
@@ -1966,51 +2088,15 @@ class ReconciliationServiceIntegrationAndConcurrencyTests(TransactionTestCase):
             transaction_date=self.dt,
             created_by=self.user,
         )
-        a_paused_in_tier2.clear()
-        release_a.clear()
-        did_pause["flag"] = False
-        a_outcome2: dict[str, object] = {}
-        b_outcome2: dict[str, object] = {}
-
-        def run_a2() -> None:
-            try:
-                a_outcome2["run"] = trigger_reconciliation(user=self.user, confirm_rerun=False)
-            except Exception as exc:
-                a_outcome2["error"] = exc
-            finally:
-                connections.close_all()
-
-        def run_b2() -> None:
-            try:
-                b_outcome2["run"] = trigger_reconciliation(user=self.user, confirm_rerun=True)
-            except Exception as exc:
-                b_outcome2["error"] = exc
-            finally:
-                connections.close_all()
-
-        with patch.object(
-            recon_services.ReconciliationResult.objects,
-            "bulk_create",
-            side_effect=pausing_bulk_create,
-        ):
-            t_a2 = threading.Thread(target=run_a2)
-            t_b2 = threading.Thread(target=run_b2)
-            t_a2.start()
-            self.assertTrue(a_paused_in_tier2.wait(timeout=5.0))
-
-            t_b2.start()
-            threading.Event().wait(0.2)
-            release_a.set()
-
-            t_a2.join(timeout=10.0)
-            t_b2.join(timeout=10.0)
-
-        self.assertIn("run", a_outcome2)
-        self.assertIn("run", b_outcome2)
+        a_outcome2, b_outcome2, worker_pids2 = _run_concurrent_race(confirm_rerun_b=True)
+        self.assertIn("run", a_outcome2, _format_outcome("Worker A (rerun scenario)", a_outcome2))
+        self.assertIn("run", b_outcome2, _format_outcome("Worker B (rerun scenario)", b_outcome2))
         self.assertFalse(a_outcome2["run"].is_rerun)
         self.assertTrue(b_outcome2["run"].is_rerun)
         self.assertEqual(b_outcome2["run"].scope_hash, a_outcome2["run"].scope_hash)
-        self.assertEqual(_count_held_reconciliation_advisory_locks(connection), 0)
+        self.assertEqual(len(worker_pids2), 2)
+        self.assertEqual(_count_held_reconciliation_advisory_locks(connection, backend_pids=worker_pids2), 0)
+        self.assertEqual(_count_held_reconciliation_advisory_locks(connection, current_backend_only=False), 0)
 
 
     def test_end_to_end_settlement_gross_cross_currency_and_stage_regression(self) -> None:
@@ -2203,10 +2289,12 @@ class Step3CarriedForwardTests(TransactionTestCase):
             side_effect=lambda *a, **kw: _FalseUnlockCursor(original_cursor(*a, **kw)),
         ):
             with reconciliation_advisory_lock(timeout_ms=500):
+                closed_pid = _get_backend_pid(connection)
                 self.assertEqual(_count_held_reconciliation_advisory_locks(connection), 1)
 
         self.assertIsNone(connection.connection)
         connection.ensure_connection()
+        self.assertEqual(_count_held_reconciliation_advisory_locks(connection, backend_pid=closed_pid), 0)
         self.assertEqual(_count_held_reconciliation_advisory_locks(connection), 0)
 
     def test_direct_settlement_gross_aggregate_overflow_raises_and_persists_nothing(self) -> None:
@@ -3322,8 +3410,10 @@ class ReconciliationStaleRecoveryTests(APITransactionTestCase):
         stale = self._create_run(run_status=ReconciliationRun.RunStatus.RUNNING, age_minutes=10)
 
         second_conn = connections.create_connection("default")
+        second_pid = None
         try:
             second_conn.ensure_connection()
+            second_pid = _get_backend_pid(second_conn)
             second_conn.set_autocommit(False)
             with second_conn.cursor() as cursor:
                 cursor.execute(
@@ -3345,6 +3435,7 @@ class ReconciliationStaleRecoveryTests(APITransactionTestCase):
 
         stale.refresh_from_db()
         self.assertEqual(stale.run_status, ReconciliationRun.RunStatus.RUNNING)
+        self.assertEqual(_count_held_reconciliation_advisory_locks(connection, backend_pid=second_pid), 0)
         self.assertEqual(_count_held_reconciliation_advisory_locks(connection), 0)
 
     def test_unrelated_operational_error_propagates_unchanged(self) -> None:

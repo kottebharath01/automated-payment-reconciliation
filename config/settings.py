@@ -11,6 +11,8 @@ from pathlib import Path
 from django.core.management.utils import get_random_secret_key
 from dotenv import load_dotenv
 
+from config.database import build_database_config
+
 # Build paths inside the project like this: BASE_DIR / "subdir".
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -143,16 +145,7 @@ ASGI_APPLICATION = "config.asgi.application"
 
 # PostgreSQL 18 database configuration from environment variables
 DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.postgresql",
-        "NAME": os.getenv("DB_NAME", "payment_reconciliation_db"),
-        "USER": os.getenv("DB_USER", "payment_reconciliation_user"),
-        "PASSWORD": os.getenv("DB_PASSWORD", ""),
-        "HOST": os.getenv("DB_HOST", "localhost"),
-        "PORT": os.getenv("DB_PORT", "5432"),
-        "ATOMIC_REQUESTS": False,
-        "CONN_MAX_AGE": 60,
-    }
+    "default": build_database_config()
 }
 
 # Cache backend for V1 DRF throttling.
