@@ -10,35 +10,61 @@ Related docs: [README](../README.md) | [System Architecture](architecture.md) | 
 
 Address these before provisioning production runtime processes:
 
-1. **No WSGI/ASGI Server in `requirements.txt`:**
-   - `requirements.txt` pins only `Django==5.2.19`, `djangorestframework==3.18.3`, `psycopg[binary]==3.3.9`, `python-dotenv==1.2.4`, and `coverage==7.17.5`.
-   - Install a production WSGI or ASGI server (such as `gunicorn` or `uvicorn`) separately in your runtime environment and point it to `config.wsgi:application` or `config.asgi:application`.
-2. **Single-Worker Process Requirement (`LocMemCache`):**
+1. **Python Runtime & Dependencies (`requirements.txt` & `.python-version`):**
+   - Root `.python-version` pins `3.11.9` (`PYTHON_VERSION=3.11.9`).
+   - `requirements.txt` pins `Django==5.2.19`, `djangorestframework==3.18.3`, `gunicorn==27.0.1`, `psycopg[binary]==3.3.9`, `python-dotenv==1.2.4`, `whitenoise==6.12.0`, and `coverage==7.17.5`.
+   - Production runs via Gunicorn (`config.wsgi:application`) with `WhiteNoiseMiddleware` and `whitenoise.storage.CompressedManifestStaticFilesStorage` serving `STATIC_ROOT` (`staticfiles/`) when `DEBUG=False` (never use Django `runserver` in production).
+2. **Single-Worker / Single-Instance Process Requirement (`LocMemCache`):**
    - `config/settings.py` configures DRF rate limiting against `django.core.cache.backends.locmem.LocMemCache` (`LOCATION="payment-reconciliation-throttle-cache"`, `MAX_ENTRIES=10000`).
-   - Because `LocMemCache` is process-local memory, multi-worker deployments isolate throttle counters per worker process. Run **1 multi-threaded worker process** (e.g., 1 process with worker threads) until `CACHES["default"]` is upgraded to a shared backend such as Redis.
-3. **External Infrastructure Boundary:**
-   - Cloud compute provisioning, managed PostgreSQL 18 hosting, TLS certificate issuance, DNS routing, and reverse proxy configuration are external operational responsibilities outside this repository.
+   - Because `LocMemCache` is process-local memory, multi-worker or multi-instance deployments isolate throttle counters per process. Run **1 Render instance** with **1 Gunicorn worker process and 4 threads** (`--workers 1 --threads 4`) until `CACHES["default"]` is upgraded to a shared backend such as Redis. Horizontal scaling requires a shared cache backend.
+3. **Timeout & Background Architecture Note:**
+   - The Render start command sets `--timeout 120` as a deployment safeguard so valid 10 MB CSV imports and synchronous reconciliation triggers do not hit Gunicorn's default `30s` kill timeout. Longer-term high-volume imports or reconciliation runs should eventually move to an asynchronous background-job architecture.
+4. **External Infrastructure Boundary:**
+   - Render service provisioning, managed PostgreSQL 18 hosting, TLS certificate issuance, DNS routing, and edge proxy configuration are external operational responsibilities outside this repository. Implementing production settings does not by itself verify live production readiness without end-to-end staging validation.
 
 ---
 
-## 2. Environment Variables Checklist (`.env.example` Template)
+## 2. Render Build, Pre-Deploy, Start & Environment Variables
 
-Configure production environment variables securely in your host/secret manager (never commit `.env` or log real secret values):
+### Render Commands
 
-| Variable | Production Requirement | Notes |
+- **Build Command** *(do NOT run `migrate` inside build)*:
+  ```bash
+  pip install -r requirements.txt && python manage.py collectstatic --noinput
+  ```
+- **Pre-Deploy Command (Migrations — separate deployment step):**
+  ```bash
+  python manage.py migrate --noinput
+  ```
+  *(If your Render plan does not support a Pre-Deploy Command, run `python manage.py migrate --noinput` as a separate release operation/one-off job before serving traffic rather than inside the image build.)*
+- **Start Command:**
+  ```bash
+  gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+  ```
+- **Health Check Path:** `/api/health/` (unauthenticated `GET` returning HTTP `200` JSON `{"status": "ok", "service": "payment_reconciliation", "version": "v1"}` with zero database queries; exempted from HTTPS redirects via `SECURE_REDIRECT_EXEMPT = [r"^api/health/$"]` when `SECURE_SSL_REDIRECT=True`).
+
+### Environment Variables Checklist (`.env.example` Template)
+
+Configure production environment variables securely in Render / your host secret manager (never commit `.env` or log real secret values):
+
+| Variable | Production / Render Requirement | Notes |
 |---|---|---|
+| `PYTHON_VERSION` | `3.11.9` | Matches root `.python-version` |
 | `DJANGO_SECRET_KEY` | Unique high-entropy random secret | Required when `DJANGO_DEBUG=False` (no insecure fallback) |
 | `DJANGO_DEBUG` | `False` | Forces fail-closed security settings and `JSONRenderer` only |
-| `DJANGO_ALLOWED_HOSTS` | Explicit domain(s), comma-separated | Must be non-empty when `DJANGO_DEBUG=False` (e.g. `api.example.com`) |
-| `DJANGO_SECURE_SSL_REDIRECT` | `True` | Redirects plain HTTP to HTTPS (exclude or handle health probes as needed at proxy) |
+| `DJANGO_ALLOWED_HOSTS` | Explicit domain(s), comma-separated | Must not contain `*`; `RENDER_EXTERNAL_HOSTNAME` is also appended automatically when present |
+| `DJANGO_CSRF_TRUSTED_ORIGINS` | Comma-separated `https://` origins | Required for HTTPS `POST`s on `/admin/` and `SessionAuthentication` (e.g., `https://example.onrender.com,https://example.com`; no wildcards) |
+| `DJANGO_SECURE_SSL_REDIRECT` | `True` | Redirects plain HTTP to HTTPS (`SECURE_REDIRECT_EXEMPT` exempts only `/api/health/`) |
 | `DJANGO_SESSION_COOKIE_SECURE` | `True` | Restricts session cookie transmission to HTTPS |
 | `DJANGO_CSRF_COOKIE_SECURE` | `True` | Restricts CSRF cookie transmission to HTTPS |
-| `DJANGO_SECURE_PROXY_SSL_HEADER` | `HTTP_X_FORWARDED_PROTO,https` | Required when reverse proxy terminates TLS |
-| `DJANGO_DRF_NUM_PROXIES` | `1` (or exact trusted proxy hop count) | Controls client IP parsing for DRF throttling |
+| `DJANGO_SECURE_PROXY_SSL_HEADER` | `HTTP_X_FORWARDED_PROTO,https` | Required behind Render's TLS reverse proxy |
+| `DJANGO_DRF_NUM_PROXIES` | `1` (or exact trusted proxy hop count) | Controls `X-Forwarded-For` parsing for DRF throttling; only enable for verified trusted proxy topology |
 | `DRF_THROTTLE_RATE_ANON` | `60/minute` (default in `.env.example`) | Anonymous request rate limit |
 | `DRF_THROTTLE_RATE_USER` | `600/minute` (default in `.env.example`) | Authenticated user request rate limit |
 | `DRF_THROTTLE_RATE_LOGIN` | `10/minute` (default in `.env.example`) | `POST /api/auth/login/` brute-force throttle |
-| `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | Production PostgreSQL 18 credentials | Dedicated least-privilege application role |
+| `USE_LOCAL_DATABASE` | `False` | Must be `False` on Render (`True` forces local `DB_*` settings) |
+| `USE_DIRECT_DATABASE_URL` | `False` (or `True` if provider uses `DIRECT_DATABASE_URL`) | Selects `DATABASE_URL` when `False`, `DIRECT_DATABASE_URL` when `True` |
+| `DATABASE_URL` / `DIRECT_DATABASE_URL` | Direct, session-affine PostgreSQL 18 URL (`sslmode=require`) | Required for session-level advisory locks (`pg_try_advisory_lock`); `-pooler.` transaction-pooling endpoints are rejected |
 | `TIME_ZONE` | `Asia/Kolkata` | Used alongside `USE_TZ=True` for report day boundaries |
 | `DJANGO_SECURE_HSTS_SECONDS` | Stage 1: `0` -> Stage 2: e.g. `31536000` | Defaults to `0`; see Section 4 staged HSTS rollout |
 | `DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS` | `False` (default) | Enable (`True`) only when HSTS > 0 and **every** affected subdomain supports HTTPS |
@@ -49,8 +75,8 @@ Configure production environment variables securely in your host/secret manager 
 ## 3. Database, Migrations & Backup Readiness (PostgreSQL 18)
 
 - [ ] Provision **PostgreSQL 18** with UTF-8 encoding and network encryption (TLS) between app host and DB server.
-- [ ] Verify least-privilege DB role can query/insert/update tables created by migrations (`CONN_MAX_AGE=60`, `ATOMIC_REQUESTS=False`).
-- [ ] Apply migrations before starting traffic:
+- [ ] Verify least-privilege DB role can query/insert/update tables created by migrations (`CONN_MAX_AGE=0` in URL mode and `CONN_MAX_AGE=60` in local mode, `ATOMIC_REQUESTS=False`).
+- [ ] Apply migrations before starting traffic (on Render, set `Pre-Deploy Command` to `python manage.py migrate --noinput`):
   ```bash
   python manage.py migrate --check || python manage.py migrate
   ```
@@ -109,9 +135,9 @@ DJANGO_SECURE_HSTS_PRELOAD=False
   - **Django Admin (`/admin/`) Network Hardening (External to Django):**
     - Within Django, `CustomUserAdmin` restricts `/admin/` user management strictly to active superusers (`is_superuser=True, is_staff=True`) and logs changes to `AuditLog`, while financial and audit `ModelAdmin` classes remain read-only.
     - **External Network Controls Required:** Because Django does not enforce network ACLs or login throttling on `/admin/login/` (`DRF_THROTTLE_RATE_LOGIN` applies only to `/api/auth/login/`), restrict `/admin/` behind VPN / explicit IP allowlisting and apply reverse-proxy rate limiting on `/admin/login/` (or disable `/admin/` at proxy level if operational admin UI is unused).
-- [ ] **Static Files:**
-  - `STATIC_URL="static/"` and `STATIC_ROOT=BASE_DIR / "staticfiles"`.
-  - Run `python manage.py collectstatic --noinput` during artifact build if Django static files will be served.
+- [ ] **Static Files (WhiteNoise):**
+  - `STATIC_URL="/static/"`, `STATIC_ROOT=BASE_DIR / "staticfiles"`, `WhiteNoiseMiddleware` placed immediately after `SecurityMiddleware`, and `STORAGES["staticfiles"]["BACKEND"] = "whitenoise.storage.CompressedManifestStaticFilesStorage"`.
+  - Render Build Command runs `python manage.py collectstatic --noinput` during image/slug build so admin and DRF browsable/static assets are pre-compressed and manifest-hashed.
 - [ ] **Logging Aggregation:**
   - `config/settings.py` routes `root`, `django`, and `apps` loggers at `INFO` to `logging.StreamHandler` (console). Configure systemd/container log drivers to retain stdout/stderr streams for audit correlation, lock contention (`SQLSTATE 55P03`), and admin recovery actions.
 
@@ -156,9 +182,11 @@ Use `POST /api/reconciliation/runs/<id>/mark-failed/` (`ADMIN` only) **only** if
 Execute in order during release verification:
 
 - [ ] `python manage.py check` passes cleanly.
-- [ ] `python manage.py check --deploy` matches target HSTS stage (Stage 1 HSTS disabled with `DJANGO_SECURE_HSTS_SECONDS=0` expecting `security.W004`, or Stage 2 HSTS enabled targeting `0` warnings).
+- [ ] `python manage.py check --deploy` matches target HSTS stage (Stage 1 initial HTTPS rollout with `DJANGO_SECURE_HSTS_SECONDS=0` expects only `security.W004`; Stage 2 HSTS enabled targets `0` warnings).
 - [ ] `python manage.py migrate --check` confirms no unapplied migrations.
-- [ ] `python manage.py test` (including `config.test_integration` and `config.tests`) passes against PostgreSQL 18 test database.
-- [ ] Single-worker multi-threaded WSGI/ASGI process responds HTTP `200` on `GET /api/health/` (`{"status": "ok", "service": "payment_reconciliation", "version": "v1"}`).
+- [ ] `python manage.py collectstatic --noinput` succeeds cleanly with `DJANGO_DEBUG=False` and produces `staticfiles/staticfiles.json` and `staticfiles/admin/css/base.css`.
+- [ ] `python manage.py test` passes against PostgreSQL 18 test database.
+- [ ] `DJANGO_ALLOWED_HOSTS` and `DJANGO_CSRF_TRUSTED_ORIGINS` (`https://<service>.onrender.com` and any custom domain) are configured without wildcard `*`.
+- [ ] Single-worker multi-threaded Gunicorn (`gunicorn config.wsgi:application --workers 1 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT`) responds HTTP `200` on `GET /api/health/` (`{"status": "ok", "service": "payment_reconciliation", "version": "v1"}`), redirects non-health HTTP requests to HTTPS, and serves `/admin/` static assets cleanly.
 - [ ] Unauthenticated request to `/api/reports/financial-summary/` returns `401 Unauthorized` JSON without Browsable API HTML.
 - [ ] Stage 1 (`DJANGO_SECURE_HSTS_SECONDS=0`) -> Stage 2 (HSTS enabled) transition verified after live HTTPS and proxy verification.

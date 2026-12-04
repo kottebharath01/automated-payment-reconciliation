@@ -7,6 +7,7 @@ from environment variables via `.env`.
 
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from django.core.management.utils import get_random_secret_key
 from dotenv import load_dotenv
@@ -86,8 +87,61 @@ if not SECRET_KEY:
             "DJANGO_SECRET_KEY environment variable is required when DJANGO_DEBUG is False."
         )
 
-raw_hosts = os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
-ALLOWED_HOSTS = [host.strip() for host in raw_hosts.split(",") if host.strip()]
+def _get_allowed_hosts() -> list[str]:
+    """Parse comma-separated DJANGO_ALLOWED_HOSTS and optional RENDER_EXTERNAL_HOSTNAME safely."""
+    raw_hosts = os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
+    hosts: list[str] = []
+    for raw_host in raw_hosts.split(","):
+        host = raw_host.strip()
+        if not host:
+            continue
+        if host == "*":
+            raise ValueError("Wildcard '*' is not allowed in DJANGO_ALLOWED_HOSTS.")
+        if host not in hosts:
+            hosts.append(host)
+
+    render_host = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
+    if render_host:
+        if render_host == "*":
+            raise ValueError("Wildcard '*' is not allowed in RENDER_EXTERNAL_HOSTNAME.")
+        if render_host not in hosts:
+            hosts.append(render_host)
+
+    return hosts
+
+
+def _get_csrf_trusted_origins(
+    var_name: str = "DJANGO_CSRF_TRUSTED_ORIGINS",
+) -> list[str]:
+    """Parse and validate comma-separated HTTPS origins for CSRF_TRUSTED_ORIGINS."""
+    raw_value = os.getenv(var_name, "")
+    origins: list[str] = []
+    for raw_origin in raw_value.split(","):
+        origin = raw_origin.strip()
+        if not origin:
+            continue
+        if "*" in origin:
+            raise ValueError(f"{var_name} must not contain wildcard origins: '{origin}'.")
+        parsed = urlsplit(origin)
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                f"{var_name} entries must use explicit 'https://<host>' origins without paths or queries, "
+                f"got '{origin}'."
+            )
+        normalized = f"https://{parsed.netloc}"
+        if normalized not in origins:
+            origins.append(normalized)
+    return origins
+
+
+ALLOWED_HOSTS = _get_allowed_hosts()
+CSRF_TRUSTED_ORIGINS = _get_csrf_trusted_origins()
 
 # Application definition
 INSTALLED_APPS = [
@@ -114,6 +168,7 @@ AUTH_USER_MODEL = "users.User"
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -186,8 +241,16 @@ USE_I18N = True
 USE_TZ = True
 
 # Static files
-STATIC_URL = "static/"
+STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+    },
+}
 
 # Default primary key field type (PostgreSQL BIGINT)
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
@@ -241,6 +304,7 @@ MAX_IMPORT_ERROR_DETAILS = 20
 
 # Security defaults & HTTPS/HSTS hardening
 SECURE_SSL_REDIRECT = False
+SECURE_REDIRECT_EXEMPT = []
 SESSION_COOKIE_SECURE = False
 CSRF_COOKIE_SECURE = False
 SECURE_HSTS_SECONDS = 0
@@ -256,6 +320,9 @@ if not DEBUG:
 
     # Fail-closed HTTPS and secure cookie defaults when DEBUG=False.
     SECURE_SSL_REDIRECT = _get_bool_env("DJANGO_SECURE_SSL_REDIRECT", default=True)
+    if SECURE_SSL_REDIRECT:
+        # Allow internal HTTP health probes on /api/health/ while redirecting all other HTTP traffic.
+        SECURE_REDIRECT_EXEMPT = [r"^api/health/$"]
     SESSION_COOKIE_SECURE = _get_bool_env("DJANGO_SESSION_COOKIE_SECURE", default=True)
     CSRF_COOKIE_SECURE = _get_bool_env("DJANGO_CSRF_COOKIE_SECURE", default=True)
 
