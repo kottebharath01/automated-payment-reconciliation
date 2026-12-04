@@ -34,7 +34,10 @@ Verified in `requirements.txt` and `config/settings.py`:
 
 | Component | Package / Setting |
 |---|---|
+| Python Runtime | `3.11.9` (pinned in `.python-version`) |
 | Web Framework | `Django==5.2.19` |
+| WSGI Server | `gunicorn==27.0.1` (`config.wsgi:application`) |
+| Static Files | `whitenoise==6.12.0` (`CompressedManifestStaticFilesStorage`) |
 | REST API | `djangorestframework==3.18.3` |
 | Database Driver | `psycopg[binary]==3.3.9` (PostgreSQL 18 target) |
 | Configuration | `python-dotenv==1.2.4` |
@@ -42,7 +45,7 @@ Verified in `requirements.txt` and `config/settings.py`:
 | Timezone | `TIME_ZONE=Asia/Kolkata` (`USE_TZ=True`) |
 | Throttle Cache Backend | Django `LocMemCache` (`MAX_ENTRIES=10000`) |
 
-> **Deployment Note:** `requirements.txt` does not bundle a production WSGI/ASGI server (such as `gunicorn` or `uvicorn`). Additionally, the configured `LocMemCache` throttle cache is per-process and requires running a **single multi-threaded worker process** unless replaced with a shared cache backend (see [docs/deployment_checklist.md](docs/deployment_checklist.md)).
+> **Deployment Note:** `requirements.txt` pins `gunicorn==27.0.1` and `whitenoise==6.12.0` for production WSGI and static-file serving (`config.wsgi:application`). The configured `LocMemCache` throttle cache is process-local memory and requires running **1 Render instance with 1 Gunicorn worker and 4 threads** (`--workers 1 --threads 4`) unless replaced with a shared cache backend (see [docs/deployment_checklist.md](docs/deployment_checklist.md)). Reconciliation uses PostgreSQL session-level advisory locks (`pg_try_advisory_lock` / `pg_advisory_unlock`) and therefore requires a **direct, session-affine PostgreSQL connection**: `config/database.py` explicitly rejects Neon `-pooler.` hostnames, while transaction-pooling endpoints from other PostgreSQL providers are not automatically detected and must be excluded via deployment configuration and manual verification.
 
 ---
 
@@ -80,7 +83,7 @@ payment_reconciliation/
 
 ### Prerequisites
 
-- Python 3.12+
+- Python `3.11.9` (pinned in [.python-version](.python-version))
 - PostgreSQL 18 (running instance with database and user privileges)
 
 ### 1. Create Virtual Environment & Install Dependencies
@@ -183,7 +186,7 @@ Full request/response schemas, query allowlists, and HTTP error contracts are do
    - Bank settlement payouts arrive via multipart CSV upload to `/api/imports/bank-settlements/` (max `10 MB`, UTF-8/BOM, validated headers, `BANK` source type).
    - Source financial tables (`business_transactions`, `gateway_transactions`, `bank_settlements`, `bank_settlement_items`) enforce ORM creation-only immutability via `ImmutableSourceModelMixin`.
 2. **Two-Stage Reconciliation:**
-   - `POST /api/reconciliation/runs/` acquires a PostgreSQL transaction advisory lock, captures eligible source IDs into a frozen `snapshot_scope`, checks duplicate `scope_hash` (requiring `confirm_rerun=true` for reruns), executes Stage 1 & Stage 2 matching, and persists immutable historical `ReconciliationResult` rows.
+   - `POST /api/reconciliation/runs/` validates clean non-atomic PostgreSQL preconditions and acquires a PostgreSQL **session-level advisory lock** (`pg_try_advisory_lock`) before any transaction snapshot, captures eligible source IDs into a frozen `snapshot_scope`, checks duplicate `scope_hash` (requiring `confirm_rerun=true` for reruns), executes Stage 1 & Stage 2 matching, and persists immutable historical `ReconciliationResult` rows. On exit (or error), `finally` cleanup explicitly releases the lock via `pg_advisory_unlock`, or closes the database connection under any unsafe state or unlock failure so PostgreSQL drops the session lock immediately. Because session-level advisory locks require a **direct, session-affine PostgreSQL connection**, PostgreSQL transaction pooling is incompatible: `config/database.py` explicitly rejects Neon hostnames containing `-pooler.`, does not automatically detect transaction-pooling endpoints from every PostgreSQL provider, and requires excluding other providers' pooled endpoints through deployment configuration and manual verification.
 3. **Exception Workflow & Reporting:**
    - Any non-`NOT_REQUIRED` `ReconciliationResult` enters exception triage (`OPEN` -> `INVESTIGATING` -> `RESOLVED` -> `OPEN`) using row-level `SELECT ... FOR UPDATE` with PostgreSQL `lock_timeout` protection and mandatory `AuditLog` entries.
    - Reports aggregate across explicit or latest `COMPLETED` runs and keep `INR` and `USD` strictly isolated.
@@ -217,6 +220,7 @@ coverage report
 
 Before deploying beyond local development:
 
-1. Add and run a dedicated WSGI or ASGI application server (not included in `requirements.txt`).
-2. Keep the application at **1 multi-threaded worker process** while `LocMemCache` is the configured cache backend, or replace `CACHES["default"]` with a shared backend (e.g., Redis) before scaling horizontally.
-3. Follow the two-stage HSTS rollout and reverse-proxy TLS header guidance in [docs/deployment_checklist.md](docs/deployment_checklist.md): start at Stage 1 with `DJANGO_SECURE_HSTS_SECONDS=0` (expecting `security.W004` while verifying HTTPS and proxy setup), then enable HSTS in Stage 2 targeting zero `python manage.py check --deploy` warnings—keeping `DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS=False` unless all affected subdomains support HTTPS and `DJANGO_SECURE_HSTS_PRELOAD=False` unless intentionally meeting preload requirements.
+1. Run the pinned Gunicorn WSGI server (`gunicorn==27.0.1` via `config.wsgi:application`) with `WhiteNoiseMiddleware` (`whitenoise==6.12.0`) behind trusted TLS reverse-proxy termination.
+2. Provide a **direct, session-affine PostgreSQL 18 connection** (`USE_LOCAL_DATABASE=False` with a non-pooled `DATABASE_URL` or `DIRECT_DATABASE_URL`) so PostgreSQL session-level advisory locks (`pg_try_advisory_lock` / `pg_advisory_unlock`) remain bound to the application session; `config/database.py` explicitly rejects Neon `-pooler.` hostnames, while other providers' transaction-pooling endpoints must be excluded manually during deployment configuration.
+3. Keep the application at **1 instance / 1 multi-threaded Gunicorn worker** (`--workers 1 --threads 4`) while `LocMemCache` is the configured cache backend, or replace `CACHES["default"]` with a shared backend (e.g., Redis) before scaling horizontally.
+4. Follow the two-stage HSTS rollout and reverse-proxy TLS header guidance in [docs/deployment_checklist.md](docs/deployment_checklist.md): start at Stage 1 with `DJANGO_SECURE_HSTS_SECONDS=0` (expecting `security.W004` while verifying HTTPS and proxy setup), then enable HSTS in Stage 2 targeting zero `python manage.py check --deploy` warnings—keeping `DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS=False` unless all affected subdomains support HTTPS and `DJANGO_SECURE_HSTS_PRELOAD=False` unless intentionally meeting preload requirements.

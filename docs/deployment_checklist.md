@@ -70,6 +70,44 @@ Configure production environment variables securely in Render / your host secret
 | `DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS` | `False` (default) | Enable (`True`) only when HSTS > 0 and **every** affected subdomain supports HTTPS |
 | `DJANGO_SECURE_HSTS_PRELOAD` | `False` (default) | Enable (`True`) only when HSTS > 0 and the organization intentionally meets preload requirements |
 
+### Render Free Plan Staging Limitations (Temporary Staging Only)
+
+> **Temporary Staging vs. Production Distinction:** Render's **Free** tier is acceptable **only** for temporary staging, smoke testing, and evaluation. **Do not deploy real production financial workloads on Render Free tiers.** Production requires paid always-on compute, managed PostgreSQL without expiry or Free-tier size caps, automated PostgreSQL backups/PITR, and automated pre-deploy migration gating.
+
+Render Free staging imposes the following infrastructure constraints:
+
+- **15-Minute Idle Spin-Down:** Free web services spin down after ~15 minutes without inbound traffic, adding cold-start latency to the next request and resetting process-local `LocMemCache` rate-limit counters on restart.
+- **Ephemeral Web Filesystem:** Container filesystem writes do not survive restarts or redeploys; rebuild static assets via the Build Command (`collectstatic`) on every deploy and do not rely on local disk persistence.
+- **30-Day Free PostgreSQL Expiration:** Render Free PostgreSQL databases expire and are deleted after **30 days**.
+- **1 GB Database Storage Limit:** Free PostgreSQL storage is capped at **1 GB**.
+- **No Automated Free Database Backups:** Automated snapshots and point-in-time recovery are **not** included on Free PostgreSQL databases; capture manual `pg_dump` exports if staging data must be preserved temporarily.
+- **Pre-Deploy Command Unavailable on Free Plan:** Render's `Pre-Deploy Command` feature is unavailable on Free web services. Never place `migrate` inside the Build Command (`pip install -r requirements.txt && python manage.py collectstatic --noinput`) or the Gunicorn startup command. Instead, follow the manual migration procedure below before opening staging traffic.
+
+#### Safe Manual Migration Procedure (Render Free Staging Only)
+
+Execute migrations from a **controlled operator environment configured specifically for the Render staging database**—never from an unverified local shell where `.env` or local defaults could accidentally migrate or validate the wrong database, and never inside the Render Build Command or Gunicorn startup command:
+
+1. **Step 1 — Explicitly select remote database configuration:**
+   - Set `USE_LOCAL_DATABASE=False` in the operator environment so `config/database.py` ignores local `DB_*` settings.
+2. **Step 2 — Select the correct connection variable (following `config/database.py` precedence with no fallback):**
+   - If `USE_DIRECT_DATABASE_URL=False`, configure `DATABASE_URL`.
+   - If `USE_DIRECT_DATABASE_URL=True`, configure `DIRECT_DATABASE_URL`.
+   - Never rely on an implicit fallback between `DIRECT_DATABASE_URL`, `DATABASE_URL`, and local `DB_*`; when `USE_LOCAL_DATABASE=False`, an empty selected URL raises a configuration error intentionally.
+3. **Step 3 — Verify connection safety:**
+   - Confirm the selected URL uses a **direct, session-affine PostgreSQL endpoint** (`sslmode=require` or stricter) and is **not** a transaction-pooling endpoint.
+   - `config/database.py` explicitly rejects Neon hostnames containing `-pooler.`, but other PostgreSQL providers' transaction-pooling endpoints are not automatically detected and require manual verification.
+   - Confirm the configured host/database target matches the intended Render staging PostgreSQL instance before executing schema changes.
+   - Never print, expose, commit, or log full database URLs or credentials.
+4. **Step 4 — Execute migrations intentionally:**
+   ```bash
+   python manage.py migrate --noinput
+   ```
+5. **Step 5 — Verify migration status:**
+   ```bash
+   python manage.py migrate --check
+   ```
+   Confirm `migrate --check` exits `0` with no unapplied migrations remaining before routing traffic to the staging web service.
+
 ---
 
 ## 3. Database, Migrations & Backup Readiness (PostgreSQL 18)
