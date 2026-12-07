@@ -5,12 +5,13 @@ import os
 import re
 import subprocess
 import sys
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import urljoin
 
 from django.conf import settings
 from django.core.cache import cache
-from django.test import SimpleTestCase, override_settings
+from django.db import DatabaseError, OperationalError
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 from config.settings import (
@@ -581,4 +582,90 @@ class ProductionSecuritySettingsTests(SimpleTestCase):
         self.assertEqual(
             result["admin_http_location"],
             "https://payment-reconciliation.onrender.com/admin/login/",
+        )
+
+
+class ReadinessHealthCheckTests(TestCase):
+    """Verify read-only PostgreSQL readiness endpoint behavior, safety, and isolation."""
+
+    @override_settings(SECURE_SSL_REDIRECT=False)
+    def test_readiness_endpoint_succeeds_with_real_database(self) -> None:
+        """Unauthenticated GET /api/health/ready/ executes SELECT 1 and returns HTTP 200 JSON."""
+        url = reverse("health-ready")
+        for _ in range(2):
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                response.json(),
+                {"status": "ok", "database": "ok"},
+            )
+
+    @override_settings(SECURE_SSL_REDIRECT=False)
+    def test_readiness_endpoint_connection_failure_returns_503_without_leaking_secrets(self) -> None:
+        """Database connection failures return generic HTTP 503 JSON and never expose credentials or hostnames."""
+        sensitive_message = (
+            "connection failed: postgresql://secret_user:super_secret_pw@ep-secret-host.neon.tech:5432/"
+            "prod_db?sslmode=require"
+        )
+        with (
+            patch("config.urls.connection.cursor", side_effect=OperationalError(sensitive_message)),
+            self.assertLogs("config.urls", level="WARNING") as captured_logs,
+        ):
+            response = self.client.get(reverse("health-ready"))
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.json(),
+            {"status": "error", "database": "unavailable"},
+        )
+        body_text = response.content.decode("utf-8")
+        log_text = "\n".join(captured_logs.output)
+        for forbidden in ("secret_user", "super_secret_pw", "ep-secret-host", "neon.tech", "prod_db", "sslmode"):
+            self.assertNotIn(forbidden, body_text)
+            self.assertNotIn(forbidden, log_text)
+
+    @override_settings(SECURE_SSL_REDIRECT=False)
+    def test_readiness_endpoint_sql_failure_closes_cursor_and_returns_503(self) -> None:
+        """SQL execution failures exit cursor cleanly, return HTTP 503 JSON, and hide internal error text."""
+        mock_cursor = MagicMock()
+        mock_cursor.execute.side_effect = DatabaseError("SELECT failed password=hidden_pw host=internal-pg.local")
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_cursor
+        mock_cm.__exit__.return_value = False
+
+        with (
+            patch("config.urls.connection.cursor", return_value=mock_cm),
+            self.assertLogs("config.urls", level="WARNING") as captured_logs,
+        ):
+            response = self.client.get(reverse("health-ready"))
+
+        mock_cursor.execute.assert_called_once_with("SELECT 1")
+        mock_cm.__exit__.assert_called_once()
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.json(),
+            {"status": "error", "database": "unavailable"},
+        )
+        body_text = response.content.decode("utf-8")
+        log_text = "\n".join(captured_logs.output)
+        for forbidden in ("hidden_pw", "internal-pg.local", "SELECT failed"):
+            self.assertNotIn(forbidden, body_text)
+            self.assertNotIn(forbidden, log_text)
+
+    @override_settings(SECURE_SSL_REDIRECT=False)
+    def test_readiness_endpoint_rejects_post_method(self) -> None:
+        """POST /api/health/ready/ must return 405 Method Not Allowed."""
+        response = self.client.post(reverse("health-ready"))
+        self.assertEqual(response.status_code, 405)
+
+    @override_settings(SECURE_SSL_REDIRECT=False)
+    def test_liveness_health_endpoint_remains_unchanged_even_if_db_unavailable(self) -> None:
+        """Existing GET /api/health/ remains unaffected and does not touch the database."""
+        with patch("config.urls.connection.cursor", side_effect=OperationalError("db down")):
+            response = self.client.get(reverse("health-check"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"status": "ok", "service": "payment_reconciliation", "version": "v1"},
         )
