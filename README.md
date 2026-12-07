@@ -138,15 +138,24 @@ Expected response:
 
 ## Environment Variables Overview
 
-All supported environment variables are templated in `.env.example`:
+All supported environment variables are templated in `.env.example` (alongside the runtime pin in `.python-version`):
 
-- **Core Django:** `DJANGO_SECRET_KEY`, `DJANGO_DEBUG`, `DJANGO_ALLOWED_HOSTS`, `TIME_ZONE`
-- **Database:** `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`
+- **Runtime & Hosts / CSRF:** `PYTHON_VERSION` (`3.11.9` in `.env.example`, matching `.python-version` for Render runtime selection), `DJANGO_SECRET_KEY`, `DJANGO_DEBUG`, `DJANGO_ALLOWED_HOSTS`, `RENDER_EXTERNAL_HOSTNAME`, `DJANGO_CSRF_TRUSTED_ORIGINS`, `TIME_ZONE`
+- **Database Selection & Connections:**
+  - Mode flags: `USE_LOCAL_DATABASE` (strict `"True"` / `"False"`, defaults to `False`), `USE_DIRECT_DATABASE_URL` (strict `"True"` / `"False"`, defaults to `False`)
+  - Local PostgreSQL (`USE_LOCAL_DATABASE=True`): `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`
+  - Remote direct/session-affine PostgreSQL URLs (`USE_LOCAL_DATABASE=False`): `DATABASE_URL` (used when `USE_DIRECT_DATABASE_URL=False`), `DIRECT_DATABASE_URL` (used when `USE_DIRECT_DATABASE_URL=True`)
 - **Production HTTPS / Cookies / Proxy:** `DJANGO_SECURE_SSL_REDIRECT`, `DJANGO_SESSION_COOKIE_SECURE`, `DJANGO_CSRF_COOKIE_SECURE`, `DJANGO_SECURE_PROXY_SSL_HEADER`, `DJANGO_DRF_NUM_PROXIES`
 - **HSTS Rollout:** `DJANGO_SECURE_HSTS_SECONDS`, `DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS`, `DJANGO_SECURE_HSTS_PRELOAD`
 - **DRF Throttling:** `DRF_THROTTLE_RATE_ANON`, `DRF_THROTTLE_RATE_USER`, `DRF_THROTTLE_RATE_LOGIN`
 
-When `DJANGO_DEBUG=False`, `config/settings.py` enforces non-empty explicit `DJANGO_ALLOWED_HOSTS`, enforces HTTPS/cookie/HSTS parsing rules, disables the DRF Browsable API renderer (forcing `JSONRenderer` only), and requires `DJANGO_SECRET_KEY` without an insecure fallback. See [docs/deployment_checklist.md](docs/deployment_checklist.md) for production requirements.
+Key configuration and validation rules implemented in `config/settings.py` and `config/database.py`:
+
+- **Hosts & CSRF Origins (`config/settings.py`):** `_get_allowed_hosts()` reads comma-separated `DJANGO_ALLOWED_HOSTS` (defaulting to `["localhost", "127.0.0.1"]` when unset, or `[]` if explicitly set blank) and appends `RENDER_EXTERNAL_HOSTNAME` when non-empty; any exact `"*"` wildcard entry in `DJANGO_ALLOWED_HOSTS` or `RENDER_EXTERNAL_HOSTNAME` raises `ValueError`. `_get_csrf_trusted_origins()` parses comma-separated `DJANGO_CSRF_TRUSTED_ORIGINS` (defaulting to `[]`), requires explicit `https://<host>` origins without paths, queries, or fragments, and rejects wildcards (`*`).
+- **Database Selection Precedence & No Silent Fallback (`config/database.py`):**
+  1. `USE_LOCAL_DATABASE=True` selects `DB_*` settings (`CONN_MAX_AGE=60`) and ignores URL variables.
+  2. When `USE_LOCAL_DATABASE=False` (default): `USE_DIRECT_DATABASE_URL=True` requires a non-empty `DIRECT_DATABASE_URL`, whereas `USE_DIRECT_DATABASE_URL=False` requires a non-empty `DATABASE_URL`—neither silently falls back to the other URL or to local `DB_*` settings (raising `ValueError` instead). URL connections enforce `postgres://` / `postgresql://`, `sslmode` in `("require", "verify-ca", "verify-full")`, `CONN_MAX_AGE=0`, `DISABLE_SERVER_SIDE_CURSORS=True`, and explicitly reject Neon `-pooler.` hostnames (other providers' transaction-pooling endpoints must be excluded manually). Any non-empty value other than `"true"` or `"false"` (case-insensitive) for either boolean flag raises `ValueError`.
+- **Production Security Defaults (`DJANGO_DEBUG=False`):** `config/settings.py` defaults `DEBUG` to `False`, requires a non-empty `DJANGO_SECRET_KEY`, disables the DRF Browsable API renderer (forcing `JSONRenderer` only), enables fail-closed HTTPS redirects (`SECURE_SSL_REDIRECT=True`, exempting `/api/health/` via `SECURE_REDIRECT_EXEMPT=[r"^api/health/$"]`), secure/HttpOnly cookies, `X_FRAME_OPTIONS="DENY"`, `SECURE_CONTENT_TYPE_NOSNIFF=True`, and keeps HSTS disabled (`SECURE_HSTS_SECONDS=0`) until explicitly configured. See [docs/deployment_checklist.md](docs/deployment_checklist.md) for deployment requirements.
 
 ---
 

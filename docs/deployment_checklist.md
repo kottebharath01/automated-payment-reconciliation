@@ -32,11 +32,13 @@ Address these before provisioning production runtime processes:
   ```bash
   pip install -r requirements.txt && python manage.py collectstatic --noinput
   ```
-- **Pre-Deploy Command (Migrations — separate deployment step):**
+- **Paid Render Plans — Pre-Deploy Command (Migrations — separate deployment step):**
   ```bash
   python manage.py migrate --noinput
   ```
-  *(If your Render plan does not support a Pre-Deploy Command, run `python manage.py migrate --noinput` as a separate release operation/one-off job before serving traffic rather than inside the image build.)*
+  *(Available only on paid Render plans that support Pre-Deploy Commands; never place `migrate` inside the Build Command or Start Command.)*
+- **Render Free Plan (Temporary Staging Only) — Manual Migration Procedure:**
+  - Free web services do **not** support `Pre-Deploy Command`. Do **not** configure a Pre-Deploy Command on Free plans or add `migrate` to Build or Start commands; execute the **Safe Manual Migration Procedure (Render Free Staging Only)** below before routing staging traffic.
 - **Start Command:**
   ```bash
   gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
@@ -114,10 +116,13 @@ Execute migrations from a **controlled operator environment configured specifica
 
 - [ ] Provision **PostgreSQL 18** with UTF-8 encoding and network encryption (TLS) between app host and DB server.
 - [ ] Verify least-privilege DB role can query/insert/update tables created by migrations (`CONN_MAX_AGE=0` in URL mode and `CONN_MAX_AGE=60` in local mode, `ATOMIC_REQUESTS=False`).
-- [ ] Apply migrations before starting traffic (on Render, set `Pre-Deploy Command` to `python manage.py migrate --noinput`):
-  ```bash
-  python manage.py migrate --check || python manage.py migrate
-  ```
+- [ ] Apply database migrations before starting traffic (never inside the Build Command or Gunicorn startup command):
+  - **Paid Render plans (supporting Pre-Deploy Commands):** Configure the Render `Pre-Deploy Command` to run:
+    ```bash
+    python manage.py migrate --noinput
+    ```
+    Then confirm zero unapplied migrations remain using `python manage.py migrate --check`.
+  - **Render Free plan (Temporary Staging Only — Pre-Deploy Command unavailable):** Do **not** attempt to configure a `Pre-Deploy Command`. Follow the **Safe Manual Migration Procedure (Render Free Staging Only)** in Section 2 (`USE_LOCAL_DATABASE=False`, verified staging target and direct/session-affine endpoint, `python manage.py migrate --noinput`, then `python manage.py migrate --check`).
 - [ ] Verify all **9 domain tables** exist (`users`, `audit_logs`, `import_batches`, `business_transactions`, `gateway_transactions`, `bank_settlements`, `bank_settlement_items`, `reconciliation_runs`, `reconciliation_results`) alongside Django/authtoken tables.
 - [ ] Create initial superuser/admin account (`python manage.py createsuperuser` or verified admin provisioning) and ensure non-admin operators receive `FINANCE` accounts via `POST /api/users/`.
 - [ ] Configure automated PostgreSQL backups (`pg_dump` / WAL archiving) and test a full restore in a staging environment before go-live.
