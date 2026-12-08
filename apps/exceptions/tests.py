@@ -614,6 +614,237 @@ class ExceptionServiceWorkflowTests(TransactionTestCase):
                 with self.assertRaises(PermissionDenied):
                     call()
 
+    def test_db_backed_actor_validation_and_role_change_across_all_services(self) -> None:
+        """
+        Reject unsaved, spoofed, inactive, and deleted actors across all 7 public services;
+        confirm ADMIN -> FINANCE in DB remains authorized using the fresh DB role.
+        """
+        open_exc = self._create_exception_row(order_suffix="DBAUTH-OPEN")
+        inv_exc = self._create_exception_row(
+            order_suffix="DBAUTH-INV",
+            review_status=ReconciliationResult.ReviewStatus.INVESTIGATING,
+            investigated_by=self.user_a,
+            investigated_at=dj_timezone.now(),
+        )
+        res_exc = self._create_exception_row(
+            order_suffix="DBAUTH-RES",
+            review_status=ReconciliationResult.ReviewStatus.RESOLVED,
+            investigated_by=self.user_a,
+            investigated_at=dj_timezone.now(),
+            resolved_by=self.user_a,
+            resolved_at=dj_timezone.now(),
+            resolution_notes="Resolved",
+        )
+
+        unsaved_admin = User(
+            username="unsaved_exc_admin",
+            email="unsaved_exc_admin@example.com",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        spoofed_admin = SimpleNamespace(
+            pk=self.user_b.pk,
+            id=self.user_b.id,
+            is_authenticated=True,
+            is_active=True,
+            role=User.Role.ADMIN,
+            username="spoofed_exc_admin",
+        )
+
+        # Inactive stale DB actor
+        deactivated_user = User.objects.create_user(
+            username="exc_stale_deactivated",
+            email="exc_stale_deactivated@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        stale_deactivated = User.objects.get(pk=deactivated_user.pk)
+        User.objects.filter(pk=deactivated_user.pk).update(is_active=False)
+
+        # Deleted stale DB actor
+        deleted_user = User.objects.create_user(
+            username="exc_stale_deleted",
+            email="exc_stale_deleted@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_deleted = User.objects.get(pk=deleted_user.pk)
+        deleted_user.delete()
+
+        for bad_actor in (
+            unsaved_admin,
+            spoofed_admin,
+            stale_deactivated,
+            stale_deleted,
+        ):
+            for call in (
+                lambda u=bad_actor: get_exceptions_queryset(user=u),
+                lambda u=bad_actor: get_exception_detail(result_id=open_exc.id, user=u),
+                lambda u=bad_actor: get_exception_audit_history(result_id=open_exc.id, user=u),
+                lambda u=bad_actor: start_exception_investigation(
+                    result_id=open_exc.id,
+                    user=u,
+                    investigation_notes="Blocked",
+                ),
+                lambda u=bad_actor: update_exception_notes(
+                    result_id=inv_exc.id,
+                    user=u,
+                    investigation_notes="Blocked",
+                ),
+                lambda u=bad_actor: resolve_exception(
+                    result_id=inv_exc.id,
+                    user=u,
+                    resolution_notes="Blocked",
+                ),
+                lambda u=bad_actor: reopen_exception(
+                    result_id=res_exc.id,
+                    user=u,
+                    reopen_reason="Blocked",
+                ),
+            ):
+                with self.assertRaises(PermissionDenied):
+                    call()
+
+        open_exc.refresh_from_db()
+        inv_exc.refresh_from_db()
+        res_exc.refresh_from_db()
+        self.assertEqual(open_exc.review_status, ReconciliationResult.ReviewStatus.OPEN)
+        self.assertEqual(inv_exc.review_status, ReconciliationResult.ReviewStatus.INVESTIGATING)
+        self.assertEqual(inv_exc.investigation_notes, "Initial review")
+        self.assertEqual(res_exc.review_status, ReconciliationResult.ReviewStatus.RESOLVED)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                entity_type="RECONCILIATION_RESULT",
+                entity_id__in=[str(open_exc.id), str(inv_exc.id), str(res_exc.id)],
+            ).count(),
+            0,
+        )
+
+        # Real DB constraint users_valid_role permits only ADMIN and FINANCE, both allowed here.
+        # Verify an ADMIN changed in DB to FINANCE remains authorized across all 7 public services
+        # and that fresh DB role information (FINANCE) is attached rather than stale ADMIN.
+        changing_admin = User.objects.create_user(
+            username="exc_role_changed_admin",
+            email="exc_role_changed_admin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_admin_ref = User.objects.get(pk=changing_admin.pk)
+        self.assertEqual(stale_admin_ref.role, User.Role.ADMIN)
+        User.objects.filter(pk=changing_admin.pk).update(role=User.Role.FINANCE)
+
+        self.assertGreaterEqual(get_exceptions_queryset(user=stale_admin_ref).count(), 3)
+        detail_obj, _ = get_exception_detail(result_id=open_exc.id, user=stale_admin_ref)
+        self.assertEqual(detail_obj.id, open_exc.id)
+        self.assertEqual(list(get_exception_audit_history(result_id=open_exc.id, user=stale_admin_ref)), [])
+
+        flow_exc = self._create_exception_row(order_suffix="ROLE-CHG-FLOW")
+        started = start_exception_investigation(
+            result_id=flow_exc.id,
+            user=stale_admin_ref,
+            investigation_notes="Authorized after ADMIN -> FINANCE",
+        )
+        self.assertEqual(started.investigated_by.role, User.Role.FINANCE)
+        update_exception_notes(
+            result_id=flow_exc.id,
+            user=stale_admin_ref,
+            investigation_notes="Notes updated after ADMIN -> FINANCE",
+        )
+        resolved = resolve_exception(
+            result_id=flow_exc.id,
+            user=stale_admin_ref,
+            resolution_notes="Resolved after ADMIN -> FINANCE",
+        )
+        self.assertEqual(resolved.resolved_by.role, User.Role.FINANCE)
+        reopened = reopen_exception(
+            result_id=flow_exc.id,
+            user=stale_admin_ref,
+            reopen_reason="Reopened after ADMIN -> FINANCE",
+        )
+        self.assertEqual(reopened.reopened_by.role, User.Role.FINANCE)
+
+    def test_workflow_mutations_use_fresh_db_actor_for_fks_descriptions_and_metadata(self) -> None:
+        """All 4 exception mutations attribute FKs, fresh DB role/username, metadata, and AuditLog."""
+        exc = self._create_exception_row(order_suffix="FRESH-ACTOR")
+        stale_actor = User.objects.get(pk=self.user_b.pk)
+        old_username = stale_actor.username
+        self.assertEqual(stale_actor.role, User.Role.ADMIN)
+        new_username = "exc_admin_b_renamed"
+        User.objects.filter(pk=self.user_b.pk).update(
+            username=new_username,
+            role=User.Role.FINANCE,
+        )
+
+        # 1. start_exception_investigation
+        started = start_exception_investigation(
+            result_id=exc.id,
+            user=stale_actor,
+            investigation_notes="Step 1 start",
+        )
+        self.assertEqual(started.investigated_by_id, self.user_b.id)
+        self.assertEqual(started.investigated_by.role, User.Role.FINANCE)
+        start_log = AuditLog.objects.get(
+            action=AUDIT_ACTION_INVESTIGATION_STARTED,
+            entity_id=str(exc.id),
+        )
+        self.assertEqual(start_log.user_id, self.user_b.id)
+        self.assertEqual(start_log.user.role, User.Role.FINANCE)
+        self.assertIn(new_username, start_log.description)
+        self.assertNotIn(f"'{old_username}'", start_log.description)
+        self.assertEqual(start_log.metadata["investigated_by_id"], self.user_b.id)
+
+        # 2. update_exception_notes
+        update_exception_notes(
+            result_id=exc.id,
+            user=stale_actor,
+            investigation_notes="Step 2 update",
+        )
+        notes_log = AuditLog.objects.get(
+            action=AUDIT_ACTION_NOTES_UPDATED,
+            entity_id=str(exc.id),
+        )
+        self.assertEqual(notes_log.user_id, self.user_b.id)
+        self.assertEqual(notes_log.user.role, User.Role.FINANCE)
+        self.assertIn(new_username, notes_log.description)
+        self.assertNotIn(f"'{old_username}'", notes_log.description)
+        self.assertEqual(notes_log.metadata["updated_by_id"], self.user_b.id)
+
+        # 3. resolve_exception
+        resolved = resolve_exception(
+            result_id=exc.id,
+            user=stale_actor,
+            resolution_notes="Step 3 resolve",
+        )
+        self.assertEqual(resolved.resolved_by_id, self.user_b.id)
+        self.assertEqual(resolved.resolved_by.role, User.Role.FINANCE)
+        resolve_log = AuditLog.objects.get(
+            action=AUDIT_ACTION_RESOLVED,
+            entity_id=str(exc.id),
+        )
+        self.assertEqual(resolve_log.user_id, self.user_b.id)
+        self.assertEqual(resolve_log.user.role, User.Role.FINANCE)
+        self.assertIn(new_username, resolve_log.description)
+        self.assertNotIn(f"'{old_username}'", resolve_log.description)
+        self.assertEqual(resolve_log.metadata["resolved_by_id"], self.user_b.id)
+
+        # 4. reopen_exception
+        reopened = reopen_exception(
+            result_id=exc.id,
+            user=stale_actor,
+            reopen_reason="Step 4 reopen",
+        )
+        self.assertEqual(reopened.reopened_by_id, self.user_b.id)
+        self.assertEqual(reopened.reopened_by.role, User.Role.FINANCE)
+        reopen_log = AuditLog.objects.get(
+            action=AUDIT_ACTION_REOPENED,
+            entity_id=str(exc.id),
+        )
+        self.assertEqual(reopen_log.user_id, self.user_b.id)
+        self.assertEqual(reopen_log.user.role, User.Role.FINANCE)
+        self.assertIn(new_username, reopen_log.description)
+        self.assertNotIn(f"'{old_username}'", reopen_log.description)
+        self.assertEqual(reopen_log.metadata["reopened_by_id"], self.user_b.id)
+
     def test_audit_log_failure_rolls_back_all_transitions(self) -> None:
         """Failure in record_audit_log rolls back ReconciliationResult mutations cleanly."""
         open_exc = self._create_exception_row(order_suffix="RB-OPEN")
@@ -965,6 +1196,38 @@ class ExceptionConcurrencyTests(TransactionTestCase):
         self.assertEqual(exc.review_status, ReconciliationResult.ReviewStatus.RESOLVED)
         self.assertEqual(exc.resolution_notes, "First committer wins resolution.")
         self.assertEqual(exc.resolved_by_id, self.user_a.id)
+
+    @override_settings(EXCEPTION_LOCK_TIMEOUT_MS=150)
+    def test_actor_row_lock_timeout_raises_55p03_409_without_side_effects(self) -> None:
+        """Concurrent FOR UPDATE lock on the acting user's row triggers SQLSTATE 55P03 -> 409."""
+        exc = self._create_exception_row(order_suffix="ACTOR-LOCK-55P03")
+
+        second_conn = connections.create_connection("default")
+        try:
+            second_conn.ensure_connection()
+            second_conn.set_autocommit(False)
+            with second_conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT id FROM users WHERE id = %s FOR UPDATE",
+                    [self.user_a.id],
+                )
+                row = cursor.fetchone()
+                self.assertEqual(row[0], self.user_a.id)
+
+            with self.assertRaises(ExceptionWorkflowConflictError) as ctx:
+                start_exception_investigation(
+                    result_id=exc.id,
+                    user=self.user_a,
+                    investigation_notes="Actor lock timeout test",
+                )
+            self.assertEqual(ctx.exception.status_code, 409)
+        finally:
+            second_conn.rollback()
+            second_conn.close()
+
+        exc.refresh_from_db()
+        self.assertEqual(exc.review_status, ReconciliationResult.ReviewStatus.OPEN)
+        self.assertEqual(AuditLog.objects.filter(entity_id=str(exc.id)).count(), 0)
 
 
 class ExceptionQueryAndFilterTests(TransactionTestCase):
@@ -1388,8 +1651,8 @@ class ExceptionQueryAndFilterTests(TransactionTestCase):
         ]
         ReconciliationResult.objects.bulk_create(extra_rows)
 
-        # 1 query for full exception list regardless of row count (with related actors & entities selected).
-        with self.assertNumQueries(1):
+        # 1 DB actor-validation query + 1 full exception list query = 2 queries regardless of row count.
+        with self.assertNumQueries(2):
             rows = list(get_exceptions_queryset(user=self.admin))
             _ = [
                 (
@@ -1428,10 +1691,11 @@ class ExceptionQueryAndFilterTests(TransactionTestCase):
         )
 
         # Detail query:
-        # 1: main result with select_related joins,
-        # 2: prefetched settlement_items (only non-null FK prefetch executes),
-        # 3: chronological audit history with select_related("user") = 3 queries total.
-        with self.assertNumQueries(3):
+        # 1: DB actor validation,
+        # 2: main result with select_related joins,
+        # 3: prefetched settlement_items (only non-null FK prefetch executes),
+        # 4: chronological audit history with select_related("user") = 4 queries total.
+        with self.assertNumQueries(4):
             detail_obj, history = get_exception_detail(
                 result_id=self.exc_inv.id,
                 user=self.admin,
@@ -1442,7 +1706,7 @@ class ExceptionQueryAndFilterTests(TransactionTestCase):
             ]
             _ = [(ev.action, ev.user.username if ev.user else None) for ev in history]
 
-        with self.assertNumQueries(3):
+        with self.assertNumQueries(4):
             stl_detail_obj, stl_history = get_exception_detail(
                 result_id=self.exc_stl_resolved.id,
                 user=self.admin,
@@ -1453,8 +1717,8 @@ class ExceptionQueryAndFilterTests(TransactionTestCase):
             ]
             _ = [(ev.action, ev.user.username if ev.user else None) for ev in stl_history]
 
-        # Standalone audit history query: 1 exists check + 1 select_related("user") query = 2 queries for all events
-        with self.assertNumQueries(2):
+        # Standalone audit history query: 1 DB actor check + 1 exists check + 1 select_related("user") query = 3 queries
+        with self.assertNumQueries(3):
             history_qs = get_exception_audit_history(result_id=detail_exc.id, user=self.admin)
             events = list(history_qs)
             _ = [(ev.action, ev.user.username if ev.user else None) for ev in events]
@@ -2173,13 +2437,13 @@ class ExceptionAPITests(APITransactionTestCase):
             format="json",
         )
 
-        # List with 2 exceptions: TokenAuth (1) + COUNT(*) (1) + paginated SELECT w/ joins (1) = 3 queries
-        with self.assertNumQueries(3):
+        # List with 2 exceptions: TokenAuth (1) + DB actor check (1) + COUNT(*) (1) + paginated SELECT w/ joins (1) = 4 queries
+        with self.assertNumQueries(4):
             res_small = self.admin_client.get(self.list_url)
         self.assertEqual(res_small.status_code, status.HTTP_200_OK)
         self.assertEqual(res_small.data["count"], 2)
 
-        # Add 12 more exceptions; list query count must remain strictly 3 (no N+1)
+        # Add 12 more exceptions; list query count must remain strictly 4 (no N+1)
         now = dj_timezone.now()
         ReconciliationResult.objects.bulk_create(
             [
@@ -2197,14 +2461,14 @@ class ExceptionAPITests(APITransactionTestCase):
                 for i in range(12)
             ]
         )
-        with self.assertNumQueries(3):
+        with self.assertNumQueries(4):
             res_scaled = self.admin_client.get(self.list_url)
         self.assertEqual(res_scaled.status_code, status.HTTP_200_OK)
         self.assertEqual(res_scaled.data["count"], 14)
 
         # Detail endpoint w/ 3 AuditLog events by multiple users:
-        # TokenAuth (1) + detail w/ select_related (1) + settlement_items Prefetch (1) + AuditLog select_related("user") (1) = 4 queries
-        with self.assertNumQueries(4):
+        # TokenAuth (1) + DB actor check (1) + detail w/ select_related (1) + settlement_items Prefetch (1) + AuditLog select_related("user") (1) = 5 queries
+        with self.assertNumQueries(5):
             detail_res = self.admin_client.get(reverse("exception-detail", args=[self.order_exc.id]))
         self.assertEqual(detail_res.status_code, status.HTTP_200_OK)
         self.assertEqual(len(detail_res.data["audit_history"]), 3)

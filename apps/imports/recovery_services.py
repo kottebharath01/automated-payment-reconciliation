@@ -18,6 +18,12 @@ from apps.payments.models import (
     BusinessTransaction,
     GatewayTransaction,
 )
+from apps.users.models import User
+from apps.users.permissions import (
+    IsAdminRole,
+    extract_valid_actor_pk,
+    require_active_user_actor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +68,7 @@ def recover_stale_processing_batch(
     the row lock triggers SQLSTATE 55P03 -> HTTP 409 rather than hanging or aborting a live
     import, and verifies zero linked transaction/settlement records exist before failing.
     """
+    extract_valid_actor_pk(acting_admin, message=IsAdminRole.message)
     cleaned_reason = (reason or "").strip() or (
         "Stale PROCESSING batch marked FAILED via admin recovery."
     )
@@ -78,6 +85,13 @@ def recover_stale_processing_batch(
         with transaction.atomic():
             with connection.cursor() as cursor:
                 cursor.execute(f"SET LOCAL lock_timeout = '{timeout_ms}ms'")
+
+            validated_admin = require_active_user_actor(
+                acting_admin,
+                allowed_roles=(User.Role.ADMIN,),
+                message=IsAdminRole.message,
+                lock=True,
+            )
 
             batch = (
                 ImportBatch.objects.select_for_update()
@@ -125,8 +139,8 @@ def recover_stale_processing_batch(
 
             recovered = fail_import_batch(
                 batch=batch,
-                reason=f"{cleaned_reason} (recovered by admin '{acting_admin.username}')",
-                user=acting_admin,
+                reason=f"{cleaned_reason} (recovered by admin '{validated_admin.username}')",
+                user=validated_admin,
                 total_records=0,
                 failed_records=0,
             )
@@ -147,7 +161,7 @@ def recover_stale_processing_batch(
 
     logger.info(
         "Admin '%s' recovered stale PROCESSING batch id=%s as FAILED.",
-        acting_admin.username,
+        validated_admin.username,
         recovered.id,
     )
     return recovered

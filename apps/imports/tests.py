@@ -5,12 +5,13 @@ import io
 import threading
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import psycopg
 from django.conf import settings
 from django.contrib.admin.sites import AdminSite
-from django.contrib.auth.models import Permission
+from django.contrib.auth.models import AnonymousUser, Permission
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import DatabaseError, IntegrityError, OperationalError, connection, connections, transaction
 from django.db.models.deletion import ProtectedError
@@ -19,9 +20,10 @@ from django.urls import path, reverse
 from django.utils import timezone as dj_timezone
 from rest_framework import status
 from rest_framework.authtoken.models import Token
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.request import Request
 from rest_framework.response import Response
-from rest_framework.test import APIClient, APITestCase
+from rest_framework.test import APIClient, APITestCase, APITransactionTestCase
 from rest_framework.views import APIView
 
 from apps.imports.admin import ImportBatchAdmin
@@ -29,6 +31,7 @@ from apps.imports.models import ImportBatch
 from apps.imports.recovery_services import (
     ImportBatchRecoveryConflictError,
     _is_lock_not_available,
+    recover_stale_processing_batch,
 )
 from apps.imports.services import (
     build_batch_result_summary,
@@ -1513,3 +1516,167 @@ class BankSettlementConcurrencyAndRecoveryTests(TransactionTestCase):
         )
         self.assertEqual(mark_res.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("1 MB", str(mark_res.data))
+
+
+class StaleImportBatchRecoveryAuthorizationTests(APITransactionTestCase):
+    """Verify DB-backed ADMIN validation, fresh attribution, and lock-timeout mapping on batch recovery."""
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_user(
+            username="imp_sec_admin",
+            email="imp_sec_admin@example.com",
+            password="AdminStrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        self.finance = User.objects.create_user(
+            username="imp_sec_finance",
+            email="imp_sec_finance@example.com",
+            password="FinanceStrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+
+    def _create_stale_batch(self, suffix: str) -> ImportBatch:
+        batch = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name=f"stale_{suffix}.csv",
+            file_hash=hashlib.sha256(f"stale-{suffix}".encode("utf-8")).hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        ImportBatch.objects.filter(pk=batch.pk).update(
+            uploaded_at=dj_timezone.now() - timedelta(minutes=10)
+        )
+        batch.refresh_from_db()
+        return batch
+
+    @override_settings(IMPORT_LOCK_TIMEOUT_MS=500, STALE_IMPORT_AGE_MINUTES=5)
+    def test_recover_stale_processing_batch_rejects_invalid_and_stale_actors_without_side_effects(
+        self,
+    ) -> None:
+        """Reject None, AnonymousUser, FINANCE, unsaved, spoofed, deleted, inactive, and demoted actors."""
+        batch = self._create_stale_batch("auth")
+
+        unsaved_admin = User(
+            username="unsaved_imp_admin",
+            email="unsaved_imp_admin@example.com",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        spoofed_actor = SimpleNamespace(
+            pk=self.admin.pk,
+            id=self.admin.id,
+            is_authenticated=True,
+            is_active=True,
+            role=User.Role.ADMIN,
+            username="spoofed_imp_admin",
+        )
+
+        # Inactive stale ADMIN in DB
+        inactive_admin = User.objects.create_user(
+            username="imp_inactive_admin",
+            email="imp_inactive_admin@example.com",
+            password="AdminStrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_inactive = User.objects.get(pk=inactive_admin.pk)
+        User.objects.filter(pk=inactive_admin.pk).update(is_active=False)
+
+        # Demoted stale ADMIN in DB
+        demoted_admin = User.objects.create_user(
+            username="imp_demoted_admin",
+            email="imp_demoted_admin@example.com",
+            password="AdminStrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_demoted = User.objects.get(pk=demoted_admin.pk)
+        User.objects.filter(pk=demoted_admin.pk).update(role=User.Role.FINANCE)
+
+        # Deleted stale ADMIN in DB
+        deleted_admin = User.objects.create_user(
+            username="imp_deleted_admin",
+            email="imp_deleted_admin@example.com",
+            password="AdminStrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_deleted = User.objects.get(pk=deleted_admin.pk)
+        deleted_admin.delete()
+
+        for bad_actor in (
+            None,
+            AnonymousUser(),
+            self.finance,
+            unsaved_admin,
+            spoofed_actor,
+            stale_inactive,
+            stale_demoted,
+            stale_deleted,
+        ):
+            with self.assertRaises(PermissionDenied):
+                recover_stale_processing_batch(
+                    batch_id=batch.id,
+                    acting_admin=bad_actor,
+                    reason="Should be rejected",
+                )
+
+        batch.refresh_from_db()
+        self.assertEqual(batch.import_status, ImportBatch.ImportStatus.PROCESSING)
+        self.assertEqual(
+            AuditLog.objects.filter(action="IMPORT_FAILED", entity_id=str(batch.id)).count(),
+            0,
+        )
+
+    @override_settings(IMPORT_LOCK_TIMEOUT_MS=500, STALE_IMPORT_AGE_MINUTES=5)
+    def test_recover_stale_processing_batch_uses_fresh_db_username_for_attribution(self) -> None:
+        """Stale in-memory username is ignored; fresh DB username is used in batch reason and AuditLog."""
+        batch = self._create_stale_batch("fresh-attr")
+        stale_admin = User.objects.get(pk=self.admin.pk)
+        self.assertEqual(stale_admin.username, "imp_sec_admin")
+
+        User.objects.filter(pk=self.admin.pk).update(username="imp_sec_admin_renamed")
+
+        recovered = recover_stale_processing_batch(
+            batch_id=batch.id,
+            acting_admin=stale_admin,
+            reason="Fresh actor attribution check",
+        )
+        self.assertEqual(recovered.import_status, ImportBatch.ImportStatus.FAILED)
+
+        audit = AuditLog.objects.get(action="IMPORT_FAILED", entity_id=str(batch.id))
+        self.assertEqual(audit.user_id, self.admin.id)
+        self.assertIn("imp_sec_admin_renamed", audit.description)
+        self.assertIn("imp_sec_admin_renamed", audit.metadata["reason"])
+        self.assertNotIn("admin 'imp_sec_admin')", audit.metadata["reason"])
+
+    @override_settings(IMPORT_LOCK_TIMEOUT_MS=150, STALE_IMPORT_AGE_MINUTES=5)
+    def test_recover_stale_processing_batch_actor_lock_timeout_returns_409_without_side_effects(
+        self,
+    ) -> None:
+        """Contention on acting_admin's users row raises ImportBatchRecoveryConflictError (409)."""
+        batch = self._create_stale_batch("actor-lock")
+
+        conn_params = connection.get_connection_params()
+        with psycopg.connect(**conn_params, autocommit=False) as lock_conn:
+            try:
+                with lock_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id FROM users WHERE id = %s FOR UPDATE",
+                        [self.admin.id],
+                    )
+                    self.assertIsNotNone(cur.fetchone())
+
+                with self.assertRaises(ImportBatchRecoveryConflictError) as ctx:
+                    recover_stale_processing_batch(
+                        batch_id=batch.id,
+                        acting_admin=self.admin,
+                        reason="Actor lock timeout test",
+                    )
+                self.assertEqual(ctx.exception.status_code, status.HTTP_409_CONFLICT)
+            finally:
+                lock_conn.rollback()
+
+        batch.refresh_from_db()
+        self.assertEqual(batch.import_status, ImportBatch.ImportStatus.PROCESSING)
+        self.assertEqual(
+            AuditLog.objects.filter(action="IMPORT_FAILED", entity_id=str(batch.id)).count(),
+            0,
+        )

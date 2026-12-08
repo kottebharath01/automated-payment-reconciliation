@@ -39,7 +39,13 @@ from apps.payments.parsers import BoundedJSONParser
 from apps.users.admin import AuditLogAdmin, CustomUserAdmin
 from apps.users.audit_services import record_audit_log
 from apps.users.models import AuditLog, User
-from apps.users.permissions import IsAdminOrFinanceRole
+from apps.users.permissions import (
+    IsAdminOrFinanceRole,
+    IsAdminRole,
+    extract_valid_actor_pk,
+    require_active_user_actor,
+    validate_actor_record,
+)
 from apps.users.services import (
     create_finance_user,
     set_user_active_status,
@@ -2612,3 +2618,150 @@ class BoundedJSONParserUsersTests(APITestCase):
             content_type="application/json",
         )
         self.assertEqual(login_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class SharedActorValidationHelperTests(TestCase):
+    """Verify shared DB-backed actor validation helpers and preserved paired PK locking."""
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_user(
+            username="shared_helper_admin",
+            email="shared_helper_admin@example.com",
+            password="AdminStrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        self.finance = User.objects.create_user(
+            username="shared_helper_finance",
+            email="shared_helper_finance@example.com",
+            password="FinanceStrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+
+    def test_extract_valid_actor_pk_rejects_invalid_and_spoofed_actors(self) -> None:
+        """None, AnonymousUser, unauthenticated, non-User objects, and unsaved Users are rejected."""
+        from types import SimpleNamespace
+
+        unsaved = User(
+            username="unsaved_helper_admin",
+            email="unsaved_helper_admin@example.com",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        spoofed = SimpleNamespace(
+            pk=self.admin.pk,
+            id=self.admin.id,
+            is_authenticated=True,
+            is_active=True,
+            role=User.Role.ADMIN,
+            username="spoofed",
+        )
+
+        for bad_actor in (None, AnonymousUser(), unsaved, spoofed):
+            with self.assertRaises(DRFPermissionDenied):
+                extract_valid_actor_pk(bad_actor, message=IsAdminRole.message)
+
+        self.assertEqual(
+            extract_valid_actor_pk(self.admin, message=IsAdminRole.message),
+            self.admin.pk,
+        )
+
+    def test_require_active_user_actor_validates_current_db_state_roles_and_lock(self) -> None:
+        """Helper checks live DB row, supports custom role tuples, and applies FOR UPDATE when requested."""
+        # Role tuple enforcement and fresh DB copy return
+        with self.assertRaises(DRFPermissionDenied):
+            require_active_user_actor(
+                self.finance,
+                allowed_roles=(User.Role.ADMIN,),
+                message=IsAdminRole.message,
+            )
+
+        self.assertEqual(
+            require_active_user_actor(
+                self.finance,
+                allowed_roles=(User.Role.ADMIN, User.Role.FINANCE),
+                message=IsAdminOrFinanceRole.message,
+            ).pk,
+            self.finance.pk,
+        )
+
+        # Stale in-memory copy sees updated DB username/role
+        stale_admin = User.objects.get(pk=self.admin.pk)
+        User.objects.filter(pk=self.admin.pk).update(username="shared_helper_admin_renamed")
+        with transaction.atomic():
+            with self.assertNumQueries(1) as ctx:
+                locked_actor = require_active_user_actor(
+                    stale_admin,
+                    allowed_roles=(User.Role.ADMIN,),
+                    message=IsAdminRole.message,
+                    lock=True,
+                )
+            self.assertIn("FOR UPDATE", ctx[0]["sql"])
+            self.assertEqual(locked_actor.username, "shared_helper_admin_renamed")
+
+        # Stale copy rejected when deactivated, demoted, or deleted in DB
+        User.objects.filter(pk=self.admin.pk).update(is_active=False)
+        with self.assertRaises(DRFPermissionDenied):
+            require_active_user_actor(
+                stale_admin,
+                allowed_roles=(User.Role.ADMIN,),
+                message=IsAdminRole.message,
+            )
+
+        User.objects.filter(pk=self.admin.pk).update(is_active=True, role=User.Role.FINANCE)
+        with self.assertRaises(DRFPermissionDenied):
+            require_active_user_actor(
+                stale_admin,
+                allowed_roles=(User.Role.ADMIN,),
+                message=IsAdminRole.message,
+            )
+
+        deletable = User.objects.create_user(
+            username="deletable_shared_admin",
+            email="deletable_shared_admin@example.com",
+            password="AdminStrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_deleted = User.objects.get(pk=deletable.pk)
+        deletable.delete()
+        with self.assertRaises(DRFPermissionDenied):
+            require_active_user_actor(
+                stale_deleted,
+                allowed_roles=(User.Role.ADMIN,),
+                message=IsAdminRole.message,
+            )
+        with self.assertRaises(DRFPermissionDenied):
+            validate_actor_record(
+                None,
+                allowed_roles=(User.Role.ADMIN,),
+                message=IsAdminRole.message,
+            )
+
+    def test_update_user_profile_preserves_paired_ascending_pk_lock_order(self) -> None:
+        """Paired lock in _lock_admin_actor_and_target executes one FOR UPDATE query ordered by PK."""
+        target_first = User.objects.create_user(
+            username="paired_target_first",
+            email="paired_target_first@example.com",
+            password="FinanceStrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        acting_higher_admin = User.objects.create_user(
+            username="paired_higher_admin",
+            email="paired_higher_admin@example.com",
+            password="AdminStrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        self.assertLess(target_first.pk, acting_higher_admin.pk)
+
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as captured:
+            update_user_profile(
+                acting_admin=acting_higher_admin,
+                target_user=target_first,
+                validated_data={"first_name": "Updated"},
+            )
+
+        for_update_queries = [q["sql"] for q in captured if "FOR UPDATE" in q["sql"]]
+        self.assertEqual(len(for_update_queries), 1)
+        self.assertIn('ORDER BY "users"."id" ASC FOR UPDATE', for_update_queries[0])

@@ -8,11 +8,12 @@ from django.db import OperationalError, connection, transaction
 from django.utils import timezone
 from psycopg import errors as psycopg_errors
 from rest_framework import status
-from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
+from rest_framework.exceptions import APIException, NotFound, ValidationError
 
 from apps.reconciliation.models import ReconciliationResult, ReconciliationRun
 from apps.users.audit_services import record_audit_log
 from apps.users.models import User
+from apps.users.permissions import extract_valid_actor_pk, require_active_user_actor
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,9 @@ DEFAULT_STALE_RECONCILIATION_AGE_MINUTES = 5
 DEFAULT_RECONCILIATION_RECOVERY_LOCK_TIMEOUT_MS = 3000
 MAX_RECOVERY_ERROR_MESSAGE_LENGTH = 500
 DEFAULT_RECOVERY_REASON = "Stale RUNNING reconciliation run marked FAILED via admin recovery."
+RECONCILIATION_RECOVERY_ADMIN_MESSAGE = (
+    "Only active ADMIN users are authorized to recover reconciliation runs."
+)
 
 
 class ReconciliationRecoveryConflictError(APIException):
@@ -70,15 +74,10 @@ def recover_stale_reconciliation_run(
     holding the row lock triggers SQLSTATE 55P03 -> HTTP 409 rather than blocking or colliding
     with Step 3's trigger advisory lock, and requires zero persisted ReconciliationResult rows.
     """
-    if (
-        acting_admin is None
-        or not getattr(acting_admin, "is_authenticated", False)
-        or not getattr(acting_admin, "is_active", False)
-        or getattr(acting_admin, "role", None) != User.Role.ADMIN
-    ):
-        raise PermissionDenied("Only active ADMIN users are authorized to recover reconciliation runs.")
-
-    safe_reason = _build_safe_recovery_reason(reason=reason, acting_admin=acting_admin)
+    extract_valid_actor_pk(
+        acting_admin,
+        message=RECONCILIATION_RECOVERY_ADMIN_MESSAGE,
+    )
     timeout_ms = max(
         1,
         int(
@@ -104,6 +103,17 @@ def recover_stale_reconciliation_run(
         with transaction.atomic():
             with connection.cursor() as cursor:
                 cursor.execute(f"SET LOCAL lock_timeout = '{timeout_ms}ms'")
+
+            validated_admin = require_active_user_actor(
+                acting_admin,
+                allowed_roles=(User.Role.ADMIN,),
+                message=RECONCILIATION_RECOVERY_ADMIN_MESSAGE,
+                lock=True,
+            )
+            safe_reason = _build_safe_recovery_reason(
+                reason=reason,
+                acting_admin=validated_admin,
+            )
 
             run = (
                 ReconciliationRun.objects.select_for_update(of=("self",))
@@ -150,7 +160,7 @@ def recover_stale_reconciliation_run(
             run.save(update_fields=["run_status", "completed_at", "error_message"])
 
             record_audit_log(
-                user=acting_admin,
+                user=validated_admin,
                 action="RECONCILIATION_RUN_FAILED",
                 entity_type="RECONCILIATION_RUN",
                 entity_id=run.id,
@@ -182,7 +192,7 @@ def recover_stale_reconciliation_run(
 
     logger.info(
         "Admin '%s' recovered stale RUNNING reconciliation run id=%s as FAILED.",
-        acting_admin.username,
+        validated_admin.username,
         run.id,
     )
     return run

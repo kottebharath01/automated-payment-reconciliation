@@ -10,7 +10,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import OperationalError, connection, transaction
 from django.db.models import Q, QuerySet
 from django.utils import timezone
-from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 
 from apps.exceptions.exceptions import ExceptionWorkflowConflictError
 from apps.payments.validators import validate_transaction_identifier
@@ -23,7 +23,7 @@ from apps.reconciliation.services import (
 )
 from apps.users.audit_services import record_audit_log
 from apps.users.models import AuditLog, User
-from apps.users.permissions import _has_active_role
+from apps.users.permissions import extract_valid_actor_pk, require_active_user_actor
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,9 @@ DEFAULT_EXCEPTION_LOCK_TIMEOUT_MS = 3000
 MAX_WORKFLOW_NOTE_LENGTH = 2000
 MAX_MISMATCH_REASON_FILTER_LENGTH = 1000
 EXCEPTION_AUDIT_ENTITY_TYPE = "RECONCILIATION_RESULT"
+EXCEPTION_ACTOR_AUTH_MESSAGE = (
+    "Only active ADMIN or FINANCE users are authorized to access or manage exceptions."
+)
 
 AUDIT_ACTION_INVESTIGATION_STARTED = "EXCEPTION_INVESTIGATION_STARTED"
 AUDIT_ACTION_NOTES_UPDATED = "EXCEPTION_NOTES_UPDATED"
@@ -53,17 +56,14 @@ class _WorkflowMutationOutput:
     action_metadata: dict[str, Any]
 
 
-def _require_exception_actor(user) -> None:
-    """Enforce that the caller is an active authenticated ADMIN or FINANCE user."""
-    if (
-        user is None
-        or not bool(getattr(user, "is_authenticated", False))
-        or not bool(getattr(user, "is_active", False))
-        or not _has_active_role(user, (User.Role.ADMIN, User.Role.FINANCE))
-    ):
-        raise PermissionDenied(
-            "Only active ADMIN or FINANCE users are authorized to access or manage exceptions."
-        )
+def _require_exception_actor(user: Any, *, lock: bool = False) -> User:
+    """Fetch and validate that the caller is an active authenticated ADMIN or FINANCE user."""
+    return require_active_user_actor(
+        user,
+        allowed_roles=(User.Role.ADMIN, User.Role.FINANCE),
+        message=EXCEPTION_ACTOR_AUTH_MESSAGE,
+        lock=lock,
+    )
 
 
 def _validate_positive_result_id(result_id: Any) -> int:
@@ -193,18 +193,21 @@ def _execute_locked_workflow_transition(
     expected_current_status: str,
     action_label: str,
     audit_action: str,
-    apply_mutation: Callable[[ReconciliationResult], _WorkflowMutationOutput],
+    apply_mutation: Callable[[ReconciliationResult, User], _WorkflowMutationOutput],
 ) -> ReconciliationResult:
     """
-    Lock a ReconciliationResult row inside an atomic block, verify invariants, apply mutation,
-    and record a complete AuditLog event before committing.
+    Lock actor and ReconciliationResult rows inside an atomic block, verify invariants,
+    apply mutation, and record a complete AuditLog event before committing.
     """
+    extract_valid_actor_pk(user, message=EXCEPTION_ACTOR_AUTH_MESSAGE)
     timeout_ms = _get_exception_lock_timeout_ms()
 
     try:
         with transaction.atomic():
             with connection.cursor() as cursor:
                 cursor.execute(f"SET LOCAL lock_timeout = '{timeout_ms}ms'")
+
+            validated_user = _require_exception_actor(user, lock=True)
 
             result = (
                 ReconciliationResult.objects.select_for_update(of=("self",))
@@ -243,7 +246,7 @@ def _execute_locked_workflow_transition(
 
             previous_review_status = result.review_status
             previous_snapshot = _build_workflow_history_snapshot(result)
-            mutation_output = apply_mutation(result)
+            mutation_output = apply_mutation(result, validated_user)
 
             result.save(update_fields=mutation_output.update_fields)
 
@@ -259,7 +262,7 @@ def _execute_locked_workflow_transition(
             }
 
             record_audit_log(
-                user=user,
+                user=validated_user,
                 action=audit_action,
                 entity_type=EXCEPTION_AUDIT_ENTITY_TYPE,
                 entity_id=str(result.id),
@@ -474,11 +477,11 @@ def start_exception_investigation(
         required=False,
     )
 
-    def _apply(result: ReconciliationResult) -> _WorkflowMutationOutput:
+    def _apply(result: ReconciliationResult, actor: User) -> _WorkflowMutationOutput:
         now = timezone.now()
         result.review_status = ReconciliationResult.ReviewStatus.INVESTIGATING
         result.investigation_notes = cleaned_notes
-        result.investigated_by = user
+        result.investigated_by = actor
         result.investigated_at = now
         return _WorkflowMutationOutput(
             update_fields=[
@@ -488,11 +491,11 @@ def start_exception_investigation(
                 "investigated_at",
             ],
             description=(
-                f"Started investigation on exception #{result.id} by user '{user.username}'."
+                f"Started investigation on exception #{result.id} by user '{actor.username}'."
             ),
             action_metadata={
                 "investigation_notes": result.investigation_notes,
-                "investigated_by_id": user.id,
+                "investigated_by_id": actor.id,
                 "investigated_at": now.isoformat(),
             },
         )
@@ -522,13 +525,13 @@ def update_exception_notes(
         required=True,
     )
 
-    def _apply(result: ReconciliationResult) -> _WorkflowMutationOutput:
+    def _apply(result: ReconciliationResult, actor: User) -> _WorkflowMutationOutput:
         previous_notes = result.investigation_notes
         result.investigation_notes = cleaned_notes
         return _WorkflowMutationOutput(
             update_fields=["investigation_notes"],
             description=(
-                f"Updated investigation notes on exception #{result.id} by user '{user.username}'."
+                f"Updated investigation notes on exception #{result.id} by user '{actor.username}'."
             ),
             action_metadata={
                 "previous_investigation_notes": previous_notes,
@@ -537,7 +540,7 @@ def update_exception_notes(
                 "investigated_at": (
                     result.investigated_at.isoformat() if result.investigated_at else None
                 ),
-                "updated_by_id": user.id,
+                "updated_by_id": actor.id,
             },
         )
 
@@ -566,11 +569,11 @@ def resolve_exception(
         required=True,
     )
 
-    def _apply(result: ReconciliationResult) -> _WorkflowMutationOutput:
+    def _apply(result: ReconciliationResult, actor: User) -> _WorkflowMutationOutput:
         now = timezone.now()
         result.review_status = ReconciliationResult.ReviewStatus.RESOLVED
         result.resolution_notes = cleaned_notes
-        result.resolved_by = user
+        result.resolved_by = actor
         result.resolved_at = now
         return _WorkflowMutationOutput(
             update_fields=[
@@ -579,11 +582,11 @@ def resolve_exception(
                 "resolved_by",
                 "resolved_at",
             ],
-            description=f"Resolved exception #{result.id} by user '{user.username}'.",
+            description=f"Resolved exception #{result.id} by user '{actor.username}'.",
             action_metadata={
                 "investigation_notes": result.investigation_notes,
                 "resolution_notes": result.resolution_notes,
-                "resolved_by_id": user.id,
+                "resolved_by_id": actor.id,
                 "resolved_at": now.isoformat(),
             },
         )
@@ -613,11 +616,11 @@ def reopen_exception(
         required=True,
     )
 
-    def _apply(result: ReconciliationResult) -> _WorkflowMutationOutput:
+    def _apply(result: ReconciliationResult, actor: User) -> _WorkflowMutationOutput:
         now = timezone.now()
         result.review_status = ReconciliationResult.ReviewStatus.OPEN
         result.reopen_reason = cleaned_reason
-        result.reopened_by = user
+        result.reopened_by = actor
         result.reopened_at = now
         return _WorkflowMutationOutput(
             update_fields=[
@@ -626,10 +629,10 @@ def reopen_exception(
                 "reopened_by",
                 "reopened_at",
             ],
-            description=f"Reopened exception #{result.id} by user '{user.username}'.",
+            description=f"Reopened exception #{result.id} by user '{actor.username}'.",
             action_metadata={
                 "reopen_reason": result.reopen_reason,
-                "reopened_by_id": user.id,
+                "reopened_by_id": actor.id,
                 "reopened_at": now.isoformat(),
             },
         )

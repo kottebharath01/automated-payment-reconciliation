@@ -5,9 +5,11 @@ import threading
 import traceback
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib import admin
+from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, OperationalError, connection, connections, models as dj_models, transaction
 from django.db.models.deletion import ProtectedError
@@ -3521,6 +3523,145 @@ class ReconciliationStaleRecoveryTests(APITransactionTestCase):
         self.assertEqual(retry_res.status_code, status.HTTP_201_CREATED)
         self.assertEqual(retry_res.data["run_status"], ReconciliationRun.RunStatus.COMPLETED)
         self.assertEqual(retry_res.data["total_records"], 1)
+
+    @override_settings(RECONCILIATION_RECOVERY_LOCK_TIMEOUT_MS=500, STALE_RECONCILIATION_AGE_MINUTES=5)
+    def test_recover_stale_run_rejects_invalid_and_stale_db_actors_without_side_effects(self) -> None:
+        """Reject None, AnonymousUser, unsaved, spoofed, deleted, inactive, and demoted ADMIN actors."""
+        stale = self._create_run(run_status=ReconciliationRun.RunStatus.RUNNING, age_minutes=10)
+
+        unsaved_admin = User(
+            username="unsaved_recon_admin",
+            email="unsaved_recon_admin@example.com",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        spoofed_actor = SimpleNamespace(
+            pk=self.admin.pk,
+            id=self.admin.id,
+            is_authenticated=True,
+            is_active=True,
+            role=User.Role.ADMIN,
+            username="spoofed_recon_admin",
+        )
+
+        inactive_admin = User.objects.create_user(
+            username="recon_inactive_admin",
+            email="recon_inactive_admin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_inactive = User.objects.get(pk=inactive_admin.pk)
+        User.objects.filter(pk=inactive_admin.pk).update(is_active=False)
+
+        demoted_admin = User.objects.create_user(
+            username="recon_demoted_admin",
+            email="recon_demoted_admin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_demoted = User.objects.get(pk=demoted_admin.pk)
+        User.objects.filter(pk=demoted_admin.pk).update(role=User.Role.FINANCE)
+
+        deleted_admin = User.objects.create_user(
+            username="recon_deleted_admin",
+            email="recon_deleted_admin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_deleted = User.objects.get(pk=deleted_admin.pk)
+        deleted_admin.delete()
+
+        for bad_actor in (
+            None,
+            AnonymousUser(),
+            unsaved_admin,
+            spoofed_actor,
+            stale_inactive,
+            stale_demoted,
+            stale_deleted,
+        ):
+            with self.assertRaises(PermissionDenied):
+                recover_stale_reconciliation_run(
+                    run_id=stale.id,
+                    acting_admin=bad_actor,
+                    reason="Should be rejected",
+                )
+
+        stale.refresh_from_db()
+        self.assertEqual(stale.run_status, ReconciliationRun.RunStatus.RUNNING)
+        self.assertEqual(stale.error_message, "")
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action="RECONCILIATION_RUN_FAILED",
+                entity_type="RECONCILIATION_RUN",
+                entity_id=str(stale.id),
+            ).count(),
+            0,
+        )
+
+    @override_settings(RECONCILIATION_RECOVERY_LOCK_TIMEOUT_MS=500, STALE_RECONCILIATION_AGE_MINUTES=5)
+    def test_recover_stale_run_uses_fresh_db_username_for_reason_and_audit(self) -> None:
+        """Stale in-memory username is ignored; fresh DB username is stored in error_message and AuditLog."""
+        stale = self._create_run(run_status=ReconciliationRun.RunStatus.RUNNING, age_minutes=10)
+        stale_admin = User.objects.get(pk=self.admin.pk)
+        User.objects.filter(pk=self.admin.pk).update(username="p6_admin_renamed")
+
+        recovered = recover_stale_reconciliation_run(
+            run_id=stale.id,
+            acting_admin=stale_admin,
+            reason="DB username check",
+        )
+        self.assertEqual(recovered.run_status, ReconciliationRun.RunStatus.FAILED)
+        self.assertIn("p6_admin_renamed", recovered.error_message)
+        self.assertNotIn(f"'{stale_admin.username}'", recovered.error_message)
+
+        audit = AuditLog.objects.get(
+            action="RECONCILIATION_RUN_FAILED",
+            entity_type="RECONCILIATION_RUN",
+            entity_id=str(stale.id),
+        )
+        self.assertEqual(audit.user_id, self.admin.id)
+        self.assertIn("p6_admin_renamed", audit.description)
+        self.assertIn("p6_admin_renamed", audit.metadata["reason"])
+
+    @override_settings(RECONCILIATION_RECOVERY_LOCK_TIMEOUT_MS=150, STALE_RECONCILIATION_AGE_MINUTES=5)
+    def test_recover_stale_run_actor_lock_timeout_returns_409_without_side_effects(self) -> None:
+        """Concurrent FOR UPDATE lock on acting_admin row raises ReconciliationRecoveryConflictError (409)."""
+        stale = self._create_run(run_status=ReconciliationRun.RunStatus.RUNNING, age_minutes=10)
+
+        second_conn = connections.create_connection("default")
+        try:
+            second_conn.ensure_connection()
+            second_conn.set_autocommit(False)
+            with second_conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT id FROM users WHERE id = %s FOR UPDATE",
+                    [self.admin.id],
+                )
+                row = cursor.fetchone()
+                self.assertEqual(row[0], self.admin.id)
+
+            with self.assertRaises(ReconciliationRecoveryConflictError) as ctx:
+                recover_stale_reconciliation_run(
+                    run_id=stale.id,
+                    acting_admin=self.admin,
+                    reason="Actor lock timeout test",
+                )
+            self.assertEqual(ctx.exception.status_code, status.HTTP_409_CONFLICT)
+        finally:
+            second_conn.rollback()
+            second_conn.close()
+
+        stale.refresh_from_db()
+        self.assertEqual(stale.run_status, ReconciliationRun.RunStatus.RUNNING)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action="RECONCILIATION_RUN_FAILED",
+                entity_type="RECONCILIATION_RUN",
+                entity_id=str(stale.id),
+            ).count(),
+            0,
+        )
 
 
 class ReconciliationAdminTests(TestCase):

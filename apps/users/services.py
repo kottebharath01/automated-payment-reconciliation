@@ -16,8 +16,10 @@ from apps.users.models import User
 from apps.users.permissions import (
     CanManageTargetUser,
     IsAdminRole,
-    _has_active_role,
     can_manage_target_user,
+    extract_valid_actor_pk,
+    require_active_user_actor,
+    validate_actor_record,
 )
 
 logger = logging.getLogger(__name__)
@@ -30,32 +32,26 @@ USER_UNIQUE_CONSTRAINT_ERRORS = {
 
 def _extract_valid_actor_pk(acting_admin: Any) -> Any:
     """Validate basic actor preconditions and return the persisted User primary key."""
-    if (
-        acting_admin is None
-        or not isinstance(acting_admin, User)
-        or not getattr(acting_admin, "is_authenticated", False)
-    ):
-        raise PermissionDenied(IsAdminRole.message)
-
-    actor_pk = getattr(acting_admin, "pk", None)
-    if actor_pk is None:
-        raise PermissionDenied(IsAdminRole.message)
-    return actor_pk
+    return extract_valid_actor_pk(acting_admin, message=IsAdminRole.message)
 
 
 def _validate_admin_record(actor: User | None) -> User:
     """Verify a fresh database User record is active and holds the ADMIN role."""
-    if not _has_active_role(actor, (User.Role.ADMIN,)):
-        raise PermissionDenied(IsAdminRole.message)
-    return actor
+    return validate_actor_record(
+        actor,
+        allowed_roles=(User.Role.ADMIN,),
+        message=IsAdminRole.message,
+    )
 
 
 def _require_admin_actor(acting_admin: Any, *, lock: bool = False) -> User:
     """Fetch and validate the acting ADMIN user's current database record."""
-    actor_pk = _extract_valid_actor_pk(acting_admin)
-    queryset = User.objects.select_for_update() if lock else User.objects
-    current_actor = queryset.filter(pk=actor_pk).first()
-    return _validate_admin_record(current_actor)
+    return require_active_user_actor(
+        acting_admin,
+        allowed_roles=(User.Role.ADMIN,),
+        message=IsAdminRole.message,
+        lock=lock,
+    )
 
 
 def _lock_admin_actor_and_target(
