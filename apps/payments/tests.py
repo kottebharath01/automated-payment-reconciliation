@@ -539,6 +539,150 @@ class PaymentModelAndOrmValidationTests(TestCase):
         dummy = self._make_business_txn(amount=F("amount"))
         self.assertIsNotNone(amount_field.pre_save(dummy, add=False))
 
+    def test_full_clean_for_processing_batch_defers_only_completed_eligibility(self) -> None:
+        """
+        full_clean_for_processing_batch() permits an active PROCESSING batch of the expected
+        source type while enforcing every other domain invariant, constraint, and normal full_clean().
+        """
+        processing_bus = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="deferred_bus.csv",
+            file_hash=hashlib.sha256(b"deferred-bus").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        processing_gw = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="deferred_gw.csv",
+            file_hash=hashlib.sha256(b"deferred-gw").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        failed_bus = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="deferred_failed.csv",
+            file_hash=hashlib.sha256(b"deferred-failed").hexdigest(),
+            import_status=ImportBatch.ImportStatus.FAILED,
+        )
+
+        # Ordinary full_clean() still rejects PROCESSING batch (JSON/normal ORM unchanged)
+        ordinary_txn = self._make_business_txn(
+            business_transaction_id="BUS-PROC-ORD",
+            order_id="ORD-PROC-ORD",
+            import_batch=processing_bus,
+        )
+        with self.assertRaises(DjangoValidationError):
+            ordinary_txn.full_clean()
+
+        # Deferred helper accepts active PROCESSING BUSINESS batch and normalizes trailing zeros
+        deferred_txn = self._make_business_txn(
+            business_transaction_id="  BUS-PROC-OK  ",
+            order_id="ORD-PROC-OK",
+            amount=Decimal("25.500"),
+            import_batch=processing_bus,
+        )
+        deferred_txn.full_clean_for_processing_batch()
+        self.assertEqual(deferred_txn.business_transaction_id, "BUS-PROC-OK")
+        self.assertEqual(deferred_txn.amount, Decimal("25.50"))
+
+        # Wrong source_type, non-PROCESSING status, and missing batch are all still rejected
+        for bad_batch in (None, processing_gw, failed_bus, self.bus_batch_ok):
+            bad_batch_txn = self._make_business_txn(
+                business_transaction_id="BUS-PROC-BADB",
+                order_id="ORD-PROC-BADB",
+                import_batch=bad_batch,
+            )
+            with self.assertRaises(DjangoValidationError):
+                bad_batch_txn.full_clean_for_processing_batch()
+
+        # Field & constraint invariants remain enforced under full_clean_for_processing_batch()
+        for bad_kwargs in (
+            {"order_id": "   "},
+            {"business_transaction_id": "BAD\nID"},
+            {"amount": Decimal("0.00")},
+            {"amount": Decimal("-1.00")},
+            {"amount": Decimal("10.555")},
+            {"currency": "EUR"},
+            {"payment_status": "CANCELLED"},
+            {"transaction_date": datetime(2026, 11, 28, 10, 0, 0)},
+        ):
+            bad_field_txn = self._make_business_txn(import_batch=processing_bus, **bad_kwargs)
+            with self.assertRaises(DjangoValidationError):
+                bad_field_txn.full_clean_for_processing_batch()
+
+    def test_gateway_full_clean_for_processing_batch_defers_only_completed_eligibility(self) -> None:
+        """
+        GatewayTransaction.full_clean_for_processing_batch() permits an active PROCESSING GATEWAY
+        batch while enforcing every other domain invariant, constraint, and normal full_clean().
+        """
+        processing_gw = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="deferred_gw_only.csv",
+            file_hash=hashlib.sha256(b"deferred-gw-only").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        processing_bus = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="deferred_bus_wrong.csv",
+            file_hash=hashlib.sha256(b"deferred-bus-wrong").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        failed_gw = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="deferred_gw_failed.csv",
+            file_hash=hashlib.sha256(b"deferred-gw-failed").hexdigest(),
+            import_status=ImportBatch.ImportStatus.FAILED,
+        )
+
+        # Ordinary full_clean() still rejects PROCESSING GATEWAY batch
+        ordinary_gw = self._make_gateway_txn(
+            gateway_transaction_id="GW-PROC-ORD",
+            order_id="ORD-GW-PROC-ORD",
+            import_batch=processing_gw,
+        )
+        with self.assertRaises(DjangoValidationError):
+            ordinary_gw.full_clean()
+
+        # Deferred helper accepts active PROCESSING GATEWAY batch and normalizes trailing zeros
+        deferred_gw = self._make_gateway_txn(
+            gateway_transaction_id="  GW-PROC-OK  ",
+            order_id="ORD-GW-PROC-OK",
+            amount=Decimal("25.500"),
+            import_batch=processing_gw,
+        )
+        deferred_gw.full_clean_for_processing_batch()
+        self.assertEqual(deferred_gw.gateway_transaction_id, "GW-PROC-OK")
+        self.assertEqual(deferred_gw.amount, Decimal("25.50"))
+
+        # Missing batch, wrong source_type, FAILED, and already-COMPLETED batches are rejected
+        for bad_batch in (None, processing_bus, failed_gw, self.gw_batch_ok):
+            bad_batch_txn = self._make_gateway_txn(
+                gateway_transaction_id="GW-PROC-BADB",
+                order_id="ORD-GW-PROC-BADB",
+                import_batch=bad_batch,
+            )
+            with self.assertRaises(DjangoValidationError):
+                bad_batch_txn.full_clean_for_processing_batch()
+
+        # Field & constraint invariants remain enforced under full_clean_for_processing_batch()
+        for bad_kwargs in (
+            {"order_id": "   "},
+            {"gateway_transaction_id": "BAD\nGW"},
+            {"amount": Decimal("0.00")},
+            {"amount": Decimal("-1.00")},
+            {"amount": Decimal("10.555")},
+            {"currency": "EUR"},
+            {"payment_status": "CANCELLED"},
+            {"transaction_date": datetime(2026, 11, 28, 10, 0, 0)},
+        ):
+            bad_field_txn = self._make_gateway_txn(import_batch=processing_gw, **bad_kwargs)
+            with self.assertRaises(DjangoValidationError):
+                bad_field_txn.full_clean_for_processing_batch()
+
 
 class PaymentServiceAndAuditTests(TestCase):
     """Verify service-layer float rejection, atomic AuditLog, and 409 IntegrityError handling."""

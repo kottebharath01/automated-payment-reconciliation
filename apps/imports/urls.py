@@ -4,6 +4,8 @@ from django.urls import path
 
 from apps.imports.views import (
     BankSettlementUploadView,
+    BusinessTransactionUploadView,
+    GatewayTransactionUploadView,
     ImportBatchDetailView,
     ImportBatchListView,
     ImportBatchMarkFailedView,
@@ -27,5 +29,15 @@ urlpatterns = [
         "bank-settlements/",
         BankSettlementUploadView.as_view(),
         name="import-bank-settlements",
+    ),
+    path(
+        "business-transactions/",
+        BusinessTransactionUploadView.as_view(),
+        name="import-business-transactions",
+    ),
+    path(
+        "gateway-transactions/",
+        GatewayTransactionUploadView.as_view(),
+        name="import-gateway-transactions",
     ),
 ]

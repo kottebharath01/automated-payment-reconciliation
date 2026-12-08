@@ -3,6 +3,7 @@
 import logging
 
 from django.db import IntegrityError, transaction
+from psycopg import errors as psycopg_errors
 from rest_framework import status
 from rest_framework.exceptions import APIException, ValidationError
 
@@ -48,6 +49,19 @@ def _log_duplicate_rejection(*, user, source_type: str, file_name: str, file_has
     )
 
 
+def _is_duplicate_batch_unique_violation(exc: IntegrityError) -> bool:
+    """Return True only when IntegrityError originates from ImportBatch active/completed uniqueness."""
+    cause = getattr(exc, "__cause__", None)
+    if cause is None:
+        return False
+    sqlstate = getattr(cause, "sqlstate", None)
+    if not isinstance(cause, psycopg_errors.UniqueViolation) or sqlstate != "23505":
+        return False
+    diag = getattr(cause, "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None) if diag is not None else None
+    return constraint_name == "imports_unique_active_or_completed_file"
+
+
 def start_import_batch(
     *,
     user,
@@ -56,11 +70,12 @@ def start_import_batch(
     file_hash: str,
 ) -> ImportBatch:
     """
-    Create a PROCESSING ImportBatch while blocking duplicate active/completed files.
+    Create a PROCESSING ImportBatch and IMPORT_STARTED AuditLog atomically while
+    blocking duplicate active/completed files.
 
     `IntegrityError` is caught OUTSIDE `transaction.atomic()` so that if a concurrent
     request triggers PostgreSQL's conditional UniqueConstraint, the rolled-back atomic
-    block does not poison the connection for subsequent audit logging.
+    block does not poison the connection for subsequent duplicate audit logging.
     """
     duplicate_exists = ImportBatch.objects.filter(
         source_type=source_type,
@@ -88,7 +103,24 @@ def start_import_batch(
                 file_hash=file_hash,
                 import_status=ImportBatch.ImportStatus.PROCESSING,
             )
+            record_audit_log(
+                user=user,
+                action="IMPORT_STARTED",
+                entity_type="IMPORT_BATCH",
+                entity_id=batch.id,
+                description=(
+                    f"Started {source_type} CSV import batch #{batch.id} ('{file_name}') "
+                    f"by '{user.username}'."
+                ),
+                metadata={
+                    "source_type": source_type,
+                    "file_name": file_name,
+                    "file_hash": file_hash,
+                },
+            )
     except IntegrityError as exc:
+        if not _is_duplicate_batch_unique_violation(exc):
+            raise
         _log_duplicate_rejection(
             user=user,
             source_type=source_type,
@@ -97,21 +129,6 @@ def start_import_batch(
         )
         raise DuplicateImportError() from exc
 
-    record_audit_log(
-        user=user,
-        action="IMPORT_STARTED",
-        entity_type="IMPORT_BATCH",
-        entity_id=batch.id,
-        description=(
-            f"Started {source_type} CSV import batch #{batch.id} ('{file_name}') "
-            f"by '{user.username}'."
-        ),
-        metadata={
-            "source_type": source_type,
-            "file_name": file_name,
-            "file_hash": file_hash,
-        },
-    )
     logger.info(
         "Started import batch id=%s source_type=%s file='%s' user='%s'.",
         batch.id,

@@ -37,7 +37,7 @@ GATEWAY_UNIQUE_CONSTRAINTS = frozenset(
 )
 
 
-def _is_expected_unique_violation(
+def is_expected_unique_violation(
     exc: IntegrityError,
     *,
     expected_constraints: frozenset[str],
@@ -61,6 +61,9 @@ def _is_expected_unique_violation(
     diag = getattr(cause, "diag", None)
     constraint_name = getattr(diag, "constraint_name", None) if diag is not None else None
     return constraint_name in expected_constraints
+
+
+_is_expected_unique_violation = is_expected_unique_violation
 
 
 class DuplicateTransactionError(APIException):
@@ -122,26 +125,17 @@ def _log_duplicate_rejection(
     )
 
 
-def _create_payment_transaction(
+def validate_payment_transaction_fields(
     *,
-    model_class: type[BusinessTransaction] | type[GatewayTransaction],
     txn_id_field: str,
-    expected_source_type: str,
-    expected_unique_constraints: frozenset[str],
-    created_action: str,
-    duplicate_action: str,
-    entity_type: str,
-    entity_label: str,
-    user,
     txn_id_value: Any,
     order_id: Any,
     amount: Any,
     currency: Any,
     payment_status: Any,
     transaction_date: Any,
-    import_batch: ImportBatch | None = None,
-):
-    """Validate inputs, enforce uniqueness (HTTP 409), persist transaction, and log atomically."""
+) -> dict[str, Any]:
+    """Validate and normalize core payment transaction fields using shared domain validators."""
     try:
         cleaned_txn_id = validate_transaction_identifier(txn_id_value, field_name=txn_id_field)
     except DjangoValidationError as exc:
@@ -176,6 +170,106 @@ def _create_payment_transaction(
         cleaned_date = validate_payment_datetime(transaction_date, field_name="transaction_date")
     except DjangoValidationError as exc:
         raise _to_drf_validation_error(exc, field_name="transaction_date") from exc
+
+    return {
+        txn_id_field: cleaned_txn_id,
+        "order_id": cleaned_order_id,
+        "amount": cleaned_amount,
+        "currency": cleaned_currency,
+        "payment_status": cleaned_status,
+        "transaction_date": cleaned_date,
+    }
+
+
+def persist_payment_transaction_record(
+    *,
+    model_class: type[BusinessTransaction] | type[GatewayTransaction],
+    txn_id_field: str,
+    created_action: str,
+    entity_type: str,
+    entity_label: str,
+    user,
+    cleaned_fields: dict[str, Any],
+    import_batch: ImportBatch | None = None,
+    allow_processing_batch: bool = False,
+):
+    """Validate model invariants, save a transaction record, and write its AuditLog atomically."""
+    cleaned_txn_id = cleaned_fields[txn_id_field]
+    cleaned_order_id = cleaned_fields["order_id"]
+    cleaned_currency = cleaned_fields["currency"]
+    cleaned_status = cleaned_fields["payment_status"]
+
+    txn = model_class(
+        **cleaned_fields,
+        import_batch=import_batch,
+        created_by=user,
+    )
+    try:
+        if allow_processing_batch:
+            # During active CSV ingestion the locked batch is still PROCESSING; run field
+            # checks, domain invariants, and constraints while deferring COMPLETED eligibility.
+            txn.full_clean_for_processing_batch()
+        else:
+            txn.full_clean(validate_unique=False)
+    except DjangoValidationError as exc:
+        raise _to_drf_validation_error(exc) from exc
+
+    txn.save()
+
+    record_audit_log(
+        user=user,
+        action=created_action,
+        entity_type=entity_type,
+        entity_id=txn.id,
+        description=(
+            f"Created {entity_label} #{txn.id} ({txn_id_field}='{cleaned_txn_id}', "
+            f"order_id='{cleaned_order_id}', {cleaned_currency} {txn.amount:.2f})."
+        ),
+        metadata={
+            txn_id_field: cleaned_txn_id,
+            "order_id": cleaned_order_id,
+            "amount": f"{txn.amount:.2f}",
+            "currency": cleaned_currency,
+            "payment_status": cleaned_status,
+            "import_batch_id": import_batch.id if import_batch else None,
+        },
+    )
+    return txn
+
+
+def _create_payment_transaction(
+    *,
+    model_class: type[BusinessTransaction] | type[GatewayTransaction],
+    txn_id_field: str,
+    expected_source_type: str,
+    expected_unique_constraints: frozenset[str],
+    created_action: str,
+    duplicate_action: str,
+    entity_type: str,
+    entity_label: str,
+    user,
+    txn_id_value: Any,
+    order_id: Any,
+    amount: Any,
+    currency: Any,
+    payment_status: Any,
+    transaction_date: Any,
+    import_batch: ImportBatch | None = None,
+):
+    """Validate inputs, enforce uniqueness (HTTP 409), persist transaction, and log atomically."""
+    cleaned_fields = validate_payment_transaction_fields(
+        txn_id_field=txn_id_field,
+        txn_id_value=txn_id_value,
+        order_id=order_id,
+        amount=amount,
+        currency=currency,
+        payment_status=payment_status,
+        transaction_date=transaction_date,
+    )
+    cleaned_txn_id = cleaned_fields[txn_id_field]
+    cleaned_order_id = cleaned_fields["order_id"]
+    cleaned_currency = cleaned_fields["currency"]
+    cleaned_status = cleaned_fields["payment_status"]
 
     if import_batch is not None:
         try:
@@ -220,42 +314,19 @@ def _create_payment_transaction(
     # roll back cleanly before persisting the duplicate rejection AuditLog entry.
     try:
         with transaction.atomic():
-            txn = model_class(
-                **{txn_id_field: cleaned_txn_id},
-                order_id=cleaned_order_id,
-                amount=cleaned_amount,
-                currency=cleaned_currency,
-                payment_status=cleaned_status,
-                transaction_date=cleaned_date,
-                import_batch=import_batch,
-                created_by=user,
-            )
-            try:
-                txn.full_clean(validate_unique=False)
-            except DjangoValidationError as exc:
-                raise _to_drf_validation_error(exc) from exc
-            txn.save()
-
-            record_audit_log(
-                user=user,
-                action=created_action,
+            txn = persist_payment_transaction_record(
+                model_class=model_class,
+                txn_id_field=txn_id_field,
+                created_action=created_action,
                 entity_type=entity_type,
-                entity_id=txn.id,
-                description=(
-                    f"Created {entity_label} #{txn.id} ({txn_id_field}='{cleaned_txn_id}', "
-                    f"order_id='{cleaned_order_id}', {cleaned_currency} {txn.amount:.2f})."
-                ),
-                metadata={
-                    txn_id_field: cleaned_txn_id,
-                    "order_id": cleaned_order_id,
-                    "amount": f"{txn.amount:.2f}",
-                    "currency": cleaned_currency,
-                    "payment_status": cleaned_status,
-                    "import_batch_id": import_batch.id if import_batch else None,
-                },
+                entity_label=entity_label,
+                user=user,
+                cleaned_fields=cleaned_fields,
+                import_batch=import_batch,
+                allow_processing_batch=False,
             )
     except IntegrityError as exc:
-        if not _is_expected_unique_violation(
+        if not is_expected_unique_violation(
             exc,
             expected_constraints=expected_unique_constraints,
         ):

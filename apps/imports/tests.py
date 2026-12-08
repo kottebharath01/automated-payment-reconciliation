@@ -16,6 +16,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import DatabaseError, IntegrityError, OperationalError, connection, connections, transaction
 from django.db.models.deletion import ProtectedError
 from django.test import RequestFactory, TestCase, TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import path, reverse
 from django.utils import timezone as dj_timezone
 from rest_framework import status
@@ -32,6 +33,10 @@ from apps.imports.recovery_services import (
     ImportBatchRecoveryConflictError,
     _is_lock_not_available,
     recover_stale_processing_batch,
+)
+from apps.imports.serializers import (
+    BusinessTransactionCsvUploadSerializer,
+    GatewayTransactionCsvUploadSerializer,
 )
 from apps.imports.services import (
     build_batch_result_summary,
@@ -578,6 +583,35 @@ class DuplicateUploadConflictAPITests(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_409_CONFLICT)
         self.assertTrue(AuditLog.objects.filter(action="IMPORT_DUPLICATE_REJECTED").exists())
 
+    def test_start_import_batch_audit_failure_leaves_no_orphan_processing_batch(self) -> None:
+        """Failure persisting IMPORT_STARTED AuditLog rolls back PROCESSING batch atomically."""
+        with patch("apps.imports.services.record_audit_log", side_effect=RuntimeError("audit boom")):
+            with self.assertRaises(RuntimeError):
+                start_import_batch(
+                    user=self.finance_user,
+                    source_type=ImportBatch.SourceType.BUSINESS,
+                    file_name="audit_fail.csv",
+                    file_hash=self.file_hash,
+                )
+
+        self.assertEqual(ImportBatch.objects.count(), 0)
+        self.assertEqual(AuditLog.objects.filter(action="IMPORT_STARTED").count(), 0)
+
+        # Unrelated IntegrityError inside start_import_batch also rolls back batch and propagates
+        with patch(
+            "apps.imports.services.record_audit_log",
+            side_effect=IntegrityError("unrelated audit FK failure"),
+        ):
+            with self.assertRaises(IntegrityError):
+                start_import_batch(
+                    user=self.finance_user,
+                    source_type=ImportBatch.SourceType.BUSINESS,
+                    file_name="audit_fk_fail.csv",
+                    file_hash=self.file_hash,
+                )
+
+        self.assertEqual(ImportBatch.objects.count(), 0)
+
 
 class ImportBatchAPITests(APITestCase):
     """Verify shared batch listing, filtering, details, results, and permissions."""
@@ -977,6 +1011,27 @@ class BankSettlementCsvImportTests(APITestCase):
             ImportBatch.objects.get(file_name="audit_end_fail.csv").import_status,
             ImportBatch.ImportStatus.FAILED,
         )
+
+    def test_bank_csv_start_audit_failure_leaves_no_orphan_processing_batch(self) -> None:
+        """IMPORT_STARTED AuditLog failure during Bank CSV upload leaves zero orphan PROCESSING batches."""
+        csv_body = "\n".join(
+            [
+                self.CSV_HEADER,
+                "STL-START-FAIL,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+            ]
+        )
+        orig_audit = AuditLog.objects.create
+
+        def _fail_bank_start_audit(**kwargs):
+            if kwargs.get("action") == "IMPORT_STARTED":
+                raise RuntimeError("simulated start audit failure")
+            return orig_audit(**kwargs)
+
+        with patch("apps.users.audit_services.AuditLog.objects.create", side_effect=_fail_bank_start_audit):
+            with self.assertRaises(RuntimeError):
+                self._upload_csv(csv_body, "bank_start_audit_fail.csv", token=self.fin_token)
+
+        self.assertFalse(ImportBatch.objects.filter(file_name="bank_start_audit_fail.csv").exists())
 
 
 class BankSettlementConcurrencyAndRecoveryTests(TransactionTestCase):
@@ -1680,3 +1735,1311 @@ class StaleImportBatchRecoveryAuthorizationTests(APITransactionTestCase):
             AuditLog.objects.filter(action="IMPORT_FAILED", entity_id=str(batch.id)).count(),
             0,
         )
+
+
+class BusinessTransactionCsvImportTests(APITestCase):
+    """Comprehensive tests for Business Transactions CSV ingestion, validation, lifecycle, and security."""
+
+    CSV_HEADER = "business_transaction_id,order_id,amount,currency,payment_status,transaction_date"
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_superuser(
+            username="bus_csv_admin",
+            email="bus_csv_admin@example.com",
+            password="StrongPassword#2026",
+        )
+        self.finance = User.objects.create_user(
+            username="bus_csv_fin",
+            email="bus_csv_fin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.inactive_user = User.objects.create_user(
+            username="bus_csv_inactive",
+            email="bus_csv_inactive@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+            is_active=False,
+        )
+        self.admin_token = Token.objects.create(user=self.admin)
+        self.fin_token = Token.objects.create(user=self.finance)
+        self.inactive_token = Token.objects.create(user=self.inactive_user)
+        self.upload_url = reverse("import-business-transactions")
+
+    def _upload_csv(
+        self,
+        csv_text: str,
+        *,
+        filename: str = "business.csv",
+        token: Token | None = None,
+        extra_data: dict | None = None,
+    ):
+        if token is not None:
+            self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        uploaded = SimpleUploadedFile(filename, csv_text.encode("utf-8"), content_type="text/csv")
+        payload: dict = {"file": uploaded}
+        if extra_data:
+            payload.update(extra_data)
+        return self.client.post(self.upload_url, data=payload, format="multipart")
+
+    def test_security_rbac_inactive_user_and_mass_assignment_blocked(self) -> None:
+        """Unauthenticated/inactive get 401; VIEWER gets 403; multipart/CSV mass assignment gets 400."""
+        valid_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                "BUS-SEC-1,ORD-SEC-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+            ]
+        )
+
+        # Unauthenticated -> 401
+        self.client.credentials()
+        self.assertEqual(self._upload_csv(valid_csv).status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Inactive token user -> 401
+        self.assertEqual(
+            self._upload_csv(valid_csv, token=self.inactive_token).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        # Disallowed role -> 403
+        viewer = SimpleNamespace(
+            pk=999999,
+            username="csv_viewer",
+            is_authenticated=True,
+            is_active=True,
+            role="VIEWER",
+        )
+        self.client.force_authenticate(user=viewer)
+        self.assertEqual(self._upload_csv(valid_csv).status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(user=None)
+
+        # Mass-assignment / unknown multipart fields -> 400 before creating batch
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        for bad_field in (
+            {"created_by": str(self.admin.id)},
+            {"import_batch": "999"},
+            {"import_batch_id": "999"},
+            {"id": "12345"},
+            {"unknown_flag": "true"},
+        ):
+            res = self._upload_csv(valid_csv, extra_data=bad_field)
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(ImportBatch.objects.count(), 0)
+        self.assertEqual(BusinessTransaction.objects.count(), 0)
+
+        # Mass-assignment CSV headers (created_by / import_batch / id) -> 400 + batch FAILED + 0 rows
+        for extra_col in ("created_by", "import_batch", "id"):
+            bad_header_csv = "\n".join(
+                [
+                    f"{self.CSV_HEADER},{extra_col}",
+                    "BUS-MA-1,ORD-MA-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z,999",
+                ]
+            )
+            res = self._upload_csv(bad_header_csv, filename=f"ma_{extra_col}.csv")
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(BusinessTransaction.objects.count(), 0)
+
+    def test_upload_serializer_rejects_missing_invalid_empty_file_and_unexpected_fields(self) -> None:
+        """BusinessTransactionCsvUploadSerializer validates required FileField before importer runs."""
+        ok_file = SimpleUploadedFile("ok.csv", b"a,b\n1,2\n", content_type="text/csv")
+        empty_file = SimpleUploadedFile("empty.csv", b"", content_type="text/csv")
+
+        for bad_data, expected_key in (
+            ({}, "file"),
+            ({"file": None}, "file"),
+            ({"file": "not-an-uploaded-file"}, "file"),
+            ({"file": empty_file}, "file"),
+            ({"file": ok_file, "created_by": "1"}, "non_field_errors"),
+        ):
+            ser = BusinessTransactionCsvUploadSerializer(data=bad_data)
+            self.assertFalse(ser.is_valid())
+            self.assertIn(expected_key, ser.errors)
+
+        valid_ser = BusinessTransactionCsvUploadSerializer(data={"file": ok_file})
+        self.assertTrue(valid_ser.is_valid(), valid_ser.errors)
+        self.assertIs(valid_ser.validated_data["file"], ok_file)
+
+        # Endpoint rejects missing/invalid/empty/extra fields at serializer layer before service call
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        with patch("apps.imports.views.import_business_transactions_csv") as mock_importer:
+            for bad_payload in (
+                {},
+                {"file": "not-an-uploaded-file"},
+                {"file": SimpleUploadedFile("empty_api.csv", b"", content_type="text/csv")},
+                {
+                    "file": SimpleUploadedFile("ok_api.csv", b"a\n1\n", content_type="text/csv"),
+                    "import_batch": "999",
+                },
+            ):
+                res = self.client.post(self.upload_url, data=bad_payload, format="multipart")
+                self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+            mock_importer.assert_not_called()
+
+    def test_file_and_csv_structure_validation_rejections(self) -> None:
+        """Missing, wrong extension, empty, oversized, bad UTF-8, binary, and invalid headers fail cleanly."""
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+
+        # Missing file
+        self.assertEqual(self.client.post(self.upload_url, {}, format="multipart").status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Wrong extension
+        txt_file = SimpleUploadedFile("bad.txt", b"a,b\n1,2\n", content_type="text/plain")
+        self.assertEqual(
+            self.client.post(self.upload_url, {"file": txt_file}, format="multipart").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Empty file (0 bytes) and whitespace-only file
+        empty_file = SimpleUploadedFile("empty.csv", b"", content_type="text/csv")
+        self.assertEqual(
+            self.client.post(self.upload_url, {"file": empty_file}, format="multipart").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        ws_file = SimpleUploadedFile("ws.csv", b"   \n\r\n ", content_type="text/csv")
+        self.assertEqual(
+            self.client.post(self.upload_url, {"file": ws_file}, format="multipart").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Oversized file
+        with override_settings(MAX_CSV_UPLOAD_SIZE_BYTES=128):
+            big_csv = self.CSV_HEADER + "\n" + ("A" * 200)
+            self.assertEqual(
+                self._upload_csv(big_csv, filename="oversized.csv").status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Invalid UTF-8 encoding
+        bad_utf8 = SimpleUploadedFile("bad_enc.csv", b"\xff\xfe\xfd", content_type="text/csv")
+        self.assertEqual(
+            self.client.post(self.upload_url, {"file": bad_utf8}, format="multipart").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Binary content (\x00 byte)
+        binary_file = SimpleUploadedFile("binary.csv", b"col1,col2\x00\nval1,val2\n", content_type="text/csv")
+        self.assertEqual(
+            self.client.post(self.upload_url, {"file": binary_file}, format="multipart").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # None of the file-level rejections should have created an ImportBatch
+        self.assertEqual(ImportBatch.objects.count(), 0)
+
+        # Structural rejections (create FAILED batch cleanly with zero BusinessTransactions)
+        structural_cases = (
+            ("missing_hdr.csv", "business_transaction_id,order_id,amount\nB1,O1,10.00\n"),
+            ("extra_hdr.csv", f"{self.CSV_HEADER},extra_col\nB1,O1,10.00,INR,SUCCESS,2026-12-01T10:30:00Z,x\n"),
+            ("dup_hdr.csv", f"{self.CSV_HEADER},order_id\nB1,O1,10.00,INR,SUCCESS,2026-12-01T10:30:00Z,O1\n"),
+            ("blank_hdr.csv", "business_transaction_id,order_id,,currency,payment_status,transaction_date\nB1,O1,10.00,INR,SUCCESS,2026-12-01T10:30:00Z\n"),
+            ("headers_only.csv", f"{self.CSV_HEADER}\n"),
+        )
+        for fname, content in structural_cases:
+            res = self._upload_csv(content, filename=fname)
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, fname)
+            batch = ImportBatch.objects.get(file_name=fname)
+            self.assertEqual(batch.source_type, ImportBatch.SourceType.BUSINESS)
+            self.assertEqual(batch.import_status, ImportBatch.ImportStatus.FAILED)
+
+        self.assertEqual(BusinessTransaction.objects.count(), 0)
+
+    def test_all_rows_valid_lifecycle_audit_and_duplicate_upload_409(self) -> None:
+        """All-valid CSV imports COMPLETED batch, exact attribution, audit logs, and blocks dup upload."""
+        csv_body = "\n".join(
+            [
+                "\ufeff" + self.CSV_HEADER,
+                "BUS-001,ORD-001,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                "BUS-002,ORD-002,250.500,USD,FAILED,2026-12-01T11:30:00+05:30",
+                "BUS-003,ORD-003,150,INR,PENDING,2026-12-01T12:30:00Z",
+            ]
+        )
+        res = self._upload_csv(csv_body, filename="valid_bus.csv", token=self.fin_token)
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        self.assertEqual(res.data["source_type"], ImportBatch.SourceType.BUSINESS)
+        self.assertEqual(res.data["file_name"], "valid_bus.csv")
+        self.assertEqual(res.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(res.data["total_records"], 3)
+        self.assertEqual(res.data["successful_records"], 3)
+        self.assertEqual(res.data["failed_records"], 0)
+        self.assertEqual(res.data["transactions_created"], 3)
+        self.assertTrue(res.data["is_eligible_for_reconciliation"])
+        self.assertEqual(res.data["errors"], [])
+
+        batch = ImportBatch.objects.get(pk=res.data["batch_id"])
+        self.assertEqual(batch.uploaded_by_id, self.finance.id)
+        txns = BusinessTransaction.objects.filter(import_batch=batch).order_by("business_transaction_id")
+        self.assertEqual(txns.count(), 3)
+        for txn in txns:
+            self.assertEqual(txn.created_by_id, self.finance.id)
+            self.assertEqual(txn.import_batch_id, batch.id)
+        self.assertEqual(txns.get(business_transaction_id="BUS-002").amount, Decimal("250.50"))
+        self.assertEqual(txns.get(business_transaction_id="BUS-003").amount, Decimal("150.00"))
+
+        self.assertEqual(AuditLog.objects.filter(action="IMPORT_STARTED", entity_id=str(batch.id)).count(), 1)
+        self.assertEqual(AuditLog.objects.filter(action="IMPORT_COMPLETED", entity_id=str(batch.id)).count(), 1)
+        self.assertEqual(AuditLog.objects.filter(action="BUSINESS_TRANSACTION_IMPORTED", entity_id=str(batch.id)).count(), 1)
+        self.assertEqual(AuditLog.objects.filter(action="BUSINESS_TRANSACTION_CREATED").count(), 3)
+
+        # Batch results endpoint also reflects summary accurately
+        summary_res = self.client.get(reverse("import-batch-results", args=[batch.id]))
+        self.assertEqual(summary_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(summary_res.data["is_eligible_for_reconciliation"])
+
+        # Duplicate COMPLETED upload returns 409 and records IMPORT_DUPLICATE_REJECTED
+        dup_res = self._upload_csv(csv_body, filename="valid_bus.csv", token=self.fin_token)
+        self.assertEqual(dup_res.status_code, status.HTTP_409_CONFLICT)
+        self.assertTrue(AuditLog.objects.filter(action="IMPORT_DUPLICATE_REJECTED").exists())
+
+    def test_field_validation_duplicates_partial_zero_success_and_error_capping(self) -> None:
+        """Exhaustive row field validation, DB/in-CSV duplicates, 0-success FAILED, and partial COMPLETED."""
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+
+        # Seed existing DB record to test existing order_id and existing business_transaction_id
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-EXIST",
+            order_id="ORD-EXIST",
+            amount=Decimal("50.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+            created_by=self.admin,
+        )
+
+        # Zero-success CSV exercising every required invalid field, bad row structure, and DB duplicate
+        zero_success_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                ",ORD-V1,10.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # blank txn id
+                "BUS-V2,,10.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # blank order id
+                "BUS-V3,ORD-V3,not_num,INR,SUCCESS,2026-12-01T10:30:00Z",  # invalid amount
+                "BUS-V4,ORD-V4,0.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # zero amount
+                "BUS-V5,ORD-V5,-5.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # negative amount
+                "BUS-V6,ORD-V6,NaN,INR,SUCCESS,2026-12-01T10:30:00Z",  # NaN
+                "BUS-V7,ORD-V7,Infinity,INR,SUCCESS,2026-12-01T10:30:00Z",  # Infinity
+                "BUS-V8,ORD-V8,10.555,INR,SUCCESS,2026-12-01T10:30:00Z",  # >2 decimals
+                "BUS-V9,ORD-V9,10.00,EUR,SUCCESS,2026-12-01T10:30:00Z",  # unsupported currency
+                "BUS-V10,ORD-V10,10.00,INR,REFUNDED,2026-12-01T10:30:00Z",  # invalid status
+                "BUS-V11,ORD-V11,10.00,INR,SUCCESS,not-a-date",  # invalid datetime
+                "BUS-V12,ORD-V12,10.00,INR,SUCCESS,2026-12-01T10:30:00",  # naive datetime
+                "BUS-V13,ORD-EXIST,10.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # existing DB order_id
+                "BUS-EXIST,ORD-V14,10.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # existing DB business_txn_id
+                "BUS-V15,ORD-V15,10.00",  # incorrect column count
+                ",,,,,",  # empty row
+            ]
+        )
+        zero_res = self._upload_csv(zero_success_csv, filename="zero_success.csv")
+        self.assertEqual(zero_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(zero_res.data["import_status"], ImportBatch.ImportStatus.FAILED)
+        self.assertEqual(zero_res.data["total_records"], 16)
+        self.assertEqual(zero_res.data["successful_records"], 0)
+        self.assertEqual(zero_res.data["failed_records"], 16)
+        self.assertEqual(zero_res.data["transactions_created"], 0)
+        self.assertFalse(zero_res.data["is_eligible_for_reconciliation"])
+        self.assertEqual(len(zero_res.data["errors"]), 16)
+        self.assertEqual(BusinessTransaction.objects.count(), 1)
+
+        # Partial import: valid rows + in-CSV duplicate order_id + in-CSV duplicate txn_id + invalid rows
+        partial_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                "BUS-P1,ORD-P1,120.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                "BUS-P2,ORD-P1,130.00,INR,SUCCESS,2026-12-01T10:35:00Z",  # dup order_id in CSV
+                "BUS-P1,ORD-P2,140.00,USD,PENDING,2026-12-01T10:40:00Z",  # dup txn_id in CSV
+                "BUS-P3,ORD-P3,200.00,USD,FAILED,2026-12-01T10:45:00Z",  # valid
+                "BUS-P4,ORD-P4,0.00,INR,SUCCESS,2026-12-01T10:50:00Z",  # invalid
+            ]
+        )
+        part_res = self._upload_csv(partial_csv, filename="partial_bus.csv")
+        self.assertEqual(part_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(part_res.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(part_res.data["total_records"], 5)
+        self.assertEqual(part_res.data["successful_records"], 2)
+        self.assertEqual(part_res.data["failed_records"], 3)
+        self.assertEqual(part_res.data["transactions_created"], 2)
+        self.assertTrue(part_res.data["is_eligible_for_reconciliation"])
+        self.assertIsNotNone(part_res.data["warning"])
+        self.assertTrue(BusinessTransaction.objects.filter(business_transaction_id="BUS-P1", order_id="ORD-P1").exists())
+        self.assertTrue(BusinessTransaction.objects.filter(business_transaction_id="BUS-P3", order_id="ORD-P3").exists())
+
+        # Bounded error details capped at settings.MAX_IMPORT_ERROR_DETAILS (20)
+        cap_rows = [self.CSV_HEADER, "BUS-CAP-OK,ORD-CAP-OK,10.00,INR,SUCCESS,2026-12-01T10:30:00Z"]
+        for i in range(25):
+            cap_rows.append(f"BUS-CAP-{i},ORD-CAP-{i},-1.00,INR,SUCCESS,2026-12-01T10:30:00Z")
+        cap_res = self._upload_csv("\n".join(cap_rows), filename="cap_bus.csv")
+        self.assertEqual(cap_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(cap_res.data["failed_records"], 25)
+        self.assertEqual(len(cap_res.data["errors"]), settings.MAX_IMPORT_ERROR_DETAILS)
+
+    def test_unexpected_db_or_audit_failure_rolls_back_batch_and_allows_retry(self) -> None:
+        """Persistence crash, row AuditLog failure, or batch AuditLog failure rolls back all rows and marks FAILED."""
+        csv_two = "\n".join(
+            [
+                self.CSV_HEADER,
+                "BUS-RB-1,ORD-RB-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                "BUS-RB-2,ORD-RB-2,200.00,USD,SUCCESS,2026-12-01T11:30:00Z",
+            ]
+        )
+        orig_save = BusinessTransaction.save
+        counter = {"n": 0}
+
+        def _crash_second_save(txn_self, *args, **kwargs):
+            counter["n"] += 1
+            if counter["n"] == 2:
+                raise DatabaseError("simulated DB failure on row 2")
+            return orig_save(txn_self, *args, **kwargs)
+
+        with patch.object(BusinessTransaction, "save", _crash_second_save):
+            with self.assertRaises(DatabaseError):
+                self._upload_csv(csv_two, filename="crash_bus.csv", token=self.fin_token)
+
+        self.assertEqual(BusinessTransaction.objects.count(), 0)
+        self.assertEqual(AuditLog.objects.filter(action="BUSINESS_TRANSACTION_CREATED").count(), 0)
+        failed_batch = ImportBatch.objects.get(file_name="crash_bus.csv")
+        self.assertEqual(failed_batch.import_status, ImportBatch.ImportStatus.FAILED)
+
+        # Retry exact same CSV after crash resolves -> 201 Created, keeping old FAILED batch
+        retry_res = self._upload_csv(csv_two, filename="crash_bus.csv", token=self.fin_token)
+        self.assertEqual(retry_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(BusinessTransaction.objects.count(), 2)
+        self.assertEqual(ImportBatch.objects.filter(file_name="crash_bus.csv").count(), 2)
+
+        # Failure persisting row-level BUSINESS_TRANSACTION_CREATED AuditLog rolls back entire batch
+        csv_row_audit = "\n".join(
+            [
+                self.CSV_HEADER,
+                "BUS-AUD-1,ORD-AUD-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                "BUS-AUD-2,ORD-AUD-2,110.00,INR,SUCCESS,2026-12-01T10:35:00Z",
+            ]
+        )
+        orig_audit_create = AuditLog.objects.create
+        created_counter = {"n": 0}
+
+        def _fail_second_row_audit(**kwargs):
+            if kwargs.get("action") == "BUSINESS_TRANSACTION_CREATED":
+                created_counter["n"] += 1
+                if created_counter["n"] == 2:
+                    raise RuntimeError("simulated row AuditLog failure")
+            return orig_audit_create(**kwargs)
+
+        with patch("apps.users.audit_services.AuditLog.objects.create", side_effect=_fail_second_row_audit):
+            with self.assertRaises(RuntimeError):
+                self._upload_csv(csv_row_audit, filename="row_audit_fail.csv", token=self.fin_token)
+
+        self.assertFalse(BusinessTransaction.objects.filter(order_id__in=["ORD-AUD-1", "ORD-AUD-2"]).exists())
+        self.assertEqual(
+            ImportBatch.objects.get(file_name="row_audit_fail.csv").import_status,
+            ImportBatch.ImportStatus.FAILED,
+        )
+
+        # Failure persisting batch-level BUSINESS_TRANSACTION_IMPORTED AuditLog rolls back entire batch
+        csv_end_audit = "\n".join(
+            [
+                self.CSV_HEADER,
+                "BUS-END-1,ORD-END-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+            ]
+        )
+
+        def _fail_end_audit(**kwargs):
+            if kwargs.get("action") == "BUSINESS_TRANSACTION_IMPORTED":
+                raise RuntimeError("simulated batch-end AuditLog failure")
+            return orig_audit_create(**kwargs)
+
+        with patch("apps.users.audit_services.AuditLog.objects.create", side_effect=_fail_end_audit):
+            with self.assertRaises(RuntimeError):
+                self._upload_csv(csv_end_audit, filename="end_audit_fail.csv", token=self.fin_token)
+
+        self.assertFalse(BusinessTransaction.objects.filter(order_id="ORD-END-1").exists())
+        self.assertEqual(
+            ImportBatch.objects.get(file_name="end_audit_fail.csv").import_status,
+            ImportBatch.ImportStatus.FAILED,
+        )
+
+    def test_duplicate_lookup_query_count_remains_o1_across_batch_sizes(self) -> None:
+        """Duplicate prechecks execute in bounded bulk IN queries rather than N per-row EXISTS queries."""
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+
+        small_rows = [
+            self.CSV_HEADER,
+            *[
+                f"BUS-Q-S-{i},ORD-Q-S-{i},10.00,INR,SUCCESS,2026-12-01T10:30:00Z"
+                for i in range(3)
+            ],
+        ]
+        large_rows = [
+            self.CSV_HEADER,
+            *[
+                f"BUS-Q-L-{i},ORD-Q-L-{i},10.00,INR,SUCCESS,2026-12-01T10:30:00Z"
+                for i in range(20)
+            ],
+        ]
+
+        with CaptureQueriesContext(connection) as small_ctx:
+            small_res = self._upload_csv("\n".join(small_rows), filename="small_q.csv")
+        self.assertEqual(small_res.status_code, status.HTTP_201_CREATED)
+
+        with CaptureQueriesContext(connection) as large_ctx:
+            large_res = self._upload_csv("\n".join(large_rows), filename="large_q.csv")
+        self.assertEqual(large_res.status_code, status.HTTP_201_CREATED)
+
+        small_select_bus = [
+            q["sql"]
+            for q in small_ctx
+            if "SELECT" in q["sql"] and '"business_transactions"' in q["sql"]
+        ]
+        large_select_bus = [
+            q["sql"]
+            for q in large_ctx
+            if "SELECT" in q["sql"] and '"business_transactions"' in q["sql"]
+        ]
+        # Exactly 2 bulk IN queries (order_id + business_transaction_id), independent of row count
+        self.assertEqual(len(small_select_bus), 2)
+        self.assertEqual(len(large_select_bus), 2)
+
+
+class BusinessTransactionCsvConcurrencyAndRecoveryTests(APITransactionTestCase):
+    """Verify PostgreSQL savepoint UniqueViolation isolation, stale-batch recovery, and reconciliation."""
+
+    CSV_HEADER = "business_transaction_id,order_id,amount,currency,payment_status,transaction_date"
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_superuser(
+            username="bus_conc_admin",
+            email="bus_conc_admin@example.com",
+            password="StrongPassword#2026",
+        )
+        self.finance = User.objects.create_user(
+            username="bus_conc_fin",
+            email="bus_conc_fin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.admin_token = Token.objects.create(user=self.admin)
+        self.fin_token = Token.objects.create(user=self.finance)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        self.upload_url = reverse("import-business-transactions")
+
+    def test_concurrent_unique_constraint_conflict_rolled_back_to_savepoint_only(self) -> None:
+        """Real PostgreSQL UniqueViolation inside a row savepoint rejects only that row, preserving siblings."""
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-RACE-1",
+            order_id="ORD-RACE-1",
+            amount=Decimal("25.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+            created_by=self.admin,
+        )
+        csv_body = "\n".join(
+            [
+                self.CSV_HEADER,
+                "BUS-OK-BEFORE,ORD-OK-BEFORE,100.00,INR,SUCCESS,2026-12-01T10:00:00Z",
+                "BUS-NEW-DUP-ORD,ORD-RACE-1,50.00,INR,SUCCESS,2026-12-01T10:05:00Z",
+                "BUS-RACE-1,ORD-NEW-DUP-TXN,60.00,INR,SUCCESS,2026-12-01T10:10:00Z",
+                "BUS-OK-AFTER,ORD-OK-AFTER,200.00,USD,PENDING,2026-12-01T10:15:00Z",
+            ]
+        )
+        uploaded = SimpleUploadedFile("race_unique.csv", csv_body.encode("utf-8"), content_type="text/csv")
+
+        # Bypass bulk precheck to force real DB UniqueViolation inside row savepoints
+        with patch(
+            "apps.payments.business_import_services._fetch_existing_field_values",
+            return_value=set(),
+        ):
+            res = self.client.post(self.upload_url, {"file": uploaded}, format="multipart")
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        self.assertEqual(res.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(res.data["successful_records"], 2)
+        self.assertEqual(res.data["failed_records"], 2)
+        self.assertEqual(res.data["transactions_created"], 2)
+        self.assertTrue(BusinessTransaction.objects.filter(order_id="ORD-OK-BEFORE").exists())
+        self.assertTrue(BusinessTransaction.objects.filter(order_id="ORD-OK-AFTER").exists())
+
+    @override_settings(IMPORT_LOCK_TIMEOUT_MS=2000, STALE_IMPORT_AGE_MINUTES=5)
+    def test_paused_business_import_after_admin_stale_recovery_aborts_with_409_and_blocks_linked_recovery(
+        self,
+    ) -> None:
+        """Stale recovery interacts cleanly with BUSINESS batches: aborts paused worker with 409; blocks when linked."""
+        csv_body = "\n".join(
+            [
+                self.CSV_HEADER,
+                "BUS-STALE-1,ORD-STALE-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+            ]
+        )
+        csv_hash = hashlib.sha256(csv_body.encode("utf-8")).hexdigest()
+        original_select_for_update = ImportBatch.objects.select_for_update
+        hook_state = {"triggered": False, "recovery_status": None, "thread_error": None}
+
+        def _recover_on_thread() -> None:
+            try:
+                batch_obj = ImportBatch.objects.get(
+                    source_type=ImportBatch.SourceType.BUSINESS,
+                    file_hash=csv_hash,
+                    import_status=ImportBatch.ImportStatus.PROCESSING,
+                )
+                ImportBatch.objects.filter(pk=batch_obj.pk).update(
+                    uploaded_at=dj_timezone.now() - timedelta(minutes=10)
+                )
+                admin_client = APIClient()
+                admin_client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+                rec_res = admin_client.post(
+                    reverse("import-batch-mark-failed", args=[batch_obj.id]),
+                    {"reason": "Stale BUSINESS recovery check"},
+                    format="json",
+                )
+                hook_state["recovery_status"] = rec_res.status_code
+            except Exception as exc:  # pragma: no cover
+                hook_state["thread_error"] = exc
+            finally:
+                connections.close_all()
+
+        def _paused_select_for_update(*args, **kwargs):
+            if not hook_state["triggered"]:
+                hook_state["triggered"] = True
+                t = threading.Thread(target=_recover_on_thread)
+                t.start()
+                t.join(timeout=10)
+            return original_select_for_update(*args, **kwargs)
+
+        uploaded = SimpleUploadedFile("paused_bus.csv", csv_body.encode("utf-8"), content_type="text/csv")
+        with patch(
+            "apps.payments.business_import_services.ImportBatch.objects.select_for_update",
+            side_effect=_paused_select_for_update,
+        ):
+            res = self.client.post(self.upload_url, {"file": uploaded}, format="multipart")
+
+        self.assertIsNone(hook_state["thread_error"])
+        self.assertEqual(hook_state["recovery_status"], status.HTTP_200_OK)
+        self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+        self.assertFalse(BusinessTransaction.objects.filter(order_id="ORD-STALE-1").exists())
+
+        # Linked BusinessTransaction blocks Admin stale recovery -> 409 Conflict
+        linked_batch = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="linked_bus.csv",
+            file_hash=hashlib.sha256(b"linked-bus").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        ImportBatch.objects.filter(pk=linked_batch.pk).update(
+            uploaded_at=dj_timezone.now() - timedelta(minutes=10)
+        )
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-LINKED-BLK",
+            order_id="ORD-LINKED-BLK",
+            amount=Decimal("40.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+            import_batch=linked_batch,
+            created_by=self.finance,
+        )
+        admin_client = APIClient()
+        admin_client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+        blk_res = admin_client.post(
+            reverse("import-batch-mark-failed", args=[linked_batch.id]),
+            {},
+            format="json",
+        )
+        self.assertEqual(blk_res.status_code, status.HTTP_409_CONFLICT)
+
+    def test_completed_business_csv_batch_participates_in_reconciliation(self) -> None:
+        """Eligible COMPLETED BUSINESS CSV batch is picked up cleanly by reconciliation."""
+        from apps.reconciliation.models import ReconciliationResult, ReconciliationRun
+        from apps.reconciliation.services import trigger_reconciliation
+
+        csv_body = "\n".join(
+            [
+                self.CSV_HEADER,
+                "BUS-REC-E2E-1,ORD-REC-E2E-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+            ]
+        )
+        uploaded = SimpleUploadedFile("e2e_rec_bus.csv", csv_body.encode("utf-8"), content_type="text/csv")
+        upload_res = self.client.post(self.upload_url, {"file": uploaded}, format="multipart")
+        self.assertEqual(upload_res.status_code, status.HTTP_201_CREATED, upload_res.data)
+        self.assertTrue(upload_res.data["is_eligible_for_reconciliation"])
+
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-REC-E2E-1",
+            order_id="ORD-REC-E2E-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 12, 1, 10, 31, tzinfo=timezone.utc),
+            created_by=self.finance,
+        )
+
+        run = trigger_reconciliation(user=self.finance)
+        self.assertEqual(run.run_status, ReconciliationRun.RunStatus.COMPLETED)
+        self.assertEqual(run.business_batch_count, 1)
+        result = ReconciliationResult.objects.get(reconciliation_run=run, order_id="ORD-REC-E2E-1")
+        self.assertEqual(result.payment_match_status, ReconciliationResult.PaymentMatchStatus.MATCHED)
+        self.assertEqual(result.business_transaction.import_batch_id, upload_res.data["batch_id"])
+
+
+class GatewayTransactionCsvImportTests(APITestCase):
+    """Comprehensive tests for Gateway Transactions CSV ingestion, validation, lifecycle, and security."""
+
+    CSV_HEADER = "gateway_transaction_id,order_id,amount,currency,payment_status,transaction_date"
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_superuser(
+            username="gw_csv_admin",
+            email="gw_csv_admin@example.com",
+            password="StrongPassword#2026",
+        )
+        self.finance = User.objects.create_user(
+            username="gw_csv_fin",
+            email="gw_csv_fin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.inactive_user = User.objects.create_user(
+            username="gw_csv_inactive",
+            email="gw_csv_inactive@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+            is_active=False,
+        )
+        self.admin_token = Token.objects.create(user=self.admin)
+        self.fin_token = Token.objects.create(user=self.finance)
+        self.inactive_token = Token.objects.create(user=self.inactive_user)
+        self.upload_url = reverse("import-gateway-transactions")
+
+    def _upload_csv(
+        self,
+        csv_text: str,
+        *,
+        filename: str = "gateway.csv",
+        token: Token | None = None,
+        extra_data: dict | None = None,
+    ):
+        if token is not None:
+            self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        uploaded = SimpleUploadedFile(filename, csv_text.encode("utf-8"), content_type="text/csv")
+        payload: dict = {"file": uploaded}
+        if extra_data:
+            payload.update(extra_data)
+        return self.client.post(self.upload_url, data=payload, format="multipart")
+
+    def test_security_rbac_admin_finance_and_mass_assignment_blocked(self) -> None:
+        """Unauthenticated/inactive get 401; disallowed role gets 403; ADMIN/FINANCE succeed; extra fields blocked."""
+        valid_csv_fin = "\n".join(
+            [
+                self.CSV_HEADER,
+                "GW-SEC-FIN-1,ORD-GW-SEC-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+            ]
+        )
+        valid_csv_admin = "\n".join(
+            [
+                self.CSV_HEADER,
+                "GW-SEC-ADM-1,ORD-GW-SEC-2,200.00,USD,SUCCESS,2026-12-01T11:30:00Z",
+            ]
+        )
+
+        # Unauthenticated -> 401
+        self.client.credentials()
+        self.assertEqual(self._upload_csv(valid_csv_fin).status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Inactive token user -> 401
+        self.assertEqual(
+            self._upload_csv(valid_csv_fin, token=self.inactive_token).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        # Unauthorized role -> 403
+        viewer = SimpleNamespace(
+            pk=999999,
+            username="gw_csv_viewer",
+            is_authenticated=True,
+            is_active=True,
+            role="VIEWER",
+        )
+        self.client.force_authenticate(user=viewer)
+        self.assertEqual(self._upload_csv(valid_csv_fin).status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(user=None)
+        self.assertEqual(ImportBatch.objects.count(), 0)
+        self.assertEqual(GatewayTransaction.objects.count(), 0)
+
+        # Mass-assignment / unknown multipart fields -> 400 with zero DB writes
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        for bad_field in (
+            {"created_by": str(self.admin.id)},
+            {"import_batch": "999"},
+            {"import_batch_id": "999"},
+            {"id": "12345"},
+            {"unknown_flag": "true"},
+        ):
+            res = self._upload_csv(valid_csv_fin, extra_data=bad_field)
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(ImportBatch.objects.count(), 0)
+        self.assertEqual(GatewayTransaction.objects.count(), 0)
+
+        # Mass-assignment CSV headers (created_by / import_batch / id) -> 400 + 0 rows created
+        for extra_col in ("created_by", "import_batch", "id"):
+            bad_header_csv = "\n".join(
+                [
+                    f"{self.CSV_HEADER},{extra_col}",
+                    "GW-MA-1,ORD-GW-MA-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z,999",
+                ]
+            )
+            res = self._upload_csv(bad_header_csv, filename=f"gw_ma_{extra_col}.csv")
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(GatewayTransaction.objects.count(), 0)
+
+        # ADMIN and FINANCE uploads both succeed
+        fin_res = self._upload_csv(valid_csv_fin, filename="gw_fin_ok.csv", token=self.fin_token)
+        self.assertEqual(fin_res.status_code, status.HTTP_201_CREATED)
+        admin_res = self._upload_csv(valid_csv_admin, filename="gw_admin_ok.csv", token=self.admin_token)
+        self.assertEqual(admin_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(GatewayTransaction.objects.count(), 2)
+
+    def test_upload_serializer_rejects_missing_invalid_empty_file_and_unexpected_fields(self) -> None:
+        """GatewayTransactionCsvUploadSerializer validates required FileField before importer runs."""
+        ok_file = SimpleUploadedFile("gw_ok.csv", b"a,b\n1,2\n", content_type="text/csv")
+        empty_file = SimpleUploadedFile("gw_empty.csv", b"", content_type="text/csv")
+
+        for bad_data, expected_key in (
+            ({}, "file"),
+            ({"file": None}, "file"),
+            ({"file": "not-an-uploaded-file"}, "file"),
+            ({"file": empty_file}, "file"),
+            ({"file": ok_file, "created_by": "1"}, "non_field_errors"),
+        ):
+            ser = GatewayTransactionCsvUploadSerializer(data=bad_data)
+            self.assertFalse(ser.is_valid())
+            self.assertIn(expected_key, ser.errors)
+
+        valid_ser = GatewayTransactionCsvUploadSerializer(data={"file": ok_file})
+        self.assertTrue(valid_ser.is_valid(), valid_ser.errors)
+        self.assertIs(valid_ser.validated_data["file"], ok_file)
+
+        # Endpoint rejects invalid serializer payloads before calling gateway importer service
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        with patch("apps.imports.views.import_gateway_transactions_csv") as mock_importer:
+            for bad_payload in (
+                {},
+                {"file": "not-an-uploaded-file"},
+                {"file": SimpleUploadedFile("gw_empty_api.csv", b"", content_type="text/csv")},
+                {
+                    "file": SimpleUploadedFile("gw_ok_api.csv", b"a\n1\n", content_type="text/csv"),
+                    "import_batch": "999",
+                },
+            ):
+                res = self.client.post(self.upload_url, data=bad_payload, format="multipart")
+                self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+            mock_importer.assert_not_called()
+
+    def test_file_and_csv_structure_validation_rejections(self) -> None:
+        """Missing, wrong extension, empty, oversized, bad UTF-8, binary, and invalid headers fail cleanly."""
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+
+        self.assertEqual(self.client.post(self.upload_url, {}, format="multipart").status_code, status.HTTP_400_BAD_REQUEST)
+
+        txt_file = SimpleUploadedFile("gw_bad.txt", b"a,b\n1,2\n", content_type="text/plain")
+        self.assertEqual(
+            self.client.post(self.upload_url, {"file": txt_file}, format="multipart").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        empty_file = SimpleUploadedFile("gw_empty.csv", b"", content_type="text/csv")
+        self.assertEqual(
+            self.client.post(self.upload_url, {"file": empty_file}, format="multipart").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        ws_file = SimpleUploadedFile("gw_ws.csv", b"   \n\r\n ", content_type="text/csv")
+        self.assertEqual(
+            self.client.post(self.upload_url, {"file": ws_file}, format="multipart").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        with override_settings(MAX_CSV_UPLOAD_SIZE_BYTES=128):
+            big_csv = self.CSV_HEADER + "\n" + ("A" * 200)
+            self.assertEqual(
+                self._upload_csv(big_csv, filename="gw_oversized.csv").status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+
+        bad_utf8 = SimpleUploadedFile("gw_bad_enc.csv", b"\xff\xfe\xfd", content_type="text/csv")
+        self.assertEqual(
+            self.client.post(self.upload_url, {"file": bad_utf8}, format="multipart").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        binary_file = SimpleUploadedFile("gw_binary.csv", b"col1,col2\x00\nval1,val2\n", content_type="text/csv")
+        self.assertEqual(
+            self.client.post(self.upload_url, {"file": binary_file}, format="multipart").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertEqual(ImportBatch.objects.count(), 0)
+
+        structural_cases = (
+            ("gw_missing_hdr.csv", "gateway_transaction_id,order_id,amount\nG1,O1,10.00\n"),
+            ("gw_extra_hdr.csv", f"{self.CSV_HEADER},extra_col\nG1,O1,10.00,INR,SUCCESS,2026-12-01T10:30:00Z,x\n"),
+            ("gw_dup_hdr.csv", f"{self.CSV_HEADER},order_id\nG1,O1,10.00,INR,SUCCESS,2026-12-01T10:30:00Z,O1\n"),
+            ("gw_blank_hdr.csv", "gateway_transaction_id,order_id,,currency,payment_status,transaction_date\nG1,O1,10.00,INR,SUCCESS,2026-12-01T10:30:00Z\n"),
+            ("gw_headers_only.csv", f"{self.CSV_HEADER}\n"),
+        )
+        for fname, content in structural_cases:
+            res = self._upload_csv(content, filename=fname)
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, fname)
+            batch = ImportBatch.objects.get(file_name=fname)
+            self.assertEqual(batch.source_type, ImportBatch.SourceType.GATEWAY)
+            self.assertEqual(batch.import_status, ImportBatch.ImportStatus.FAILED)
+
+        self.assertEqual(GatewayTransaction.objects.count(), 0)
+
+    def test_all_rows_valid_lifecycle_audit_and_duplicate_upload_409(self) -> None:
+        """All-valid Gateway CSV imports COMPLETED batch, exact attribution, audit logs, and blocks dup upload."""
+        csv_body = "\n".join(
+            [
+                "\ufeff" + self.CSV_HEADER,
+                "GW-001,ORD-GW-001,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                "GW-002,ORD-GW-002,250.500,USD,FAILED,2026-12-01T11:30:00+05:30",
+                "GW-003,ORD-GW-003,150,INR,PENDING,2026-12-01T12:30:00Z",
+            ]
+        )
+        res = self._upload_csv(csv_body, filename="valid_gw.csv", token=self.fin_token)
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        self.assertEqual(res.data["source_type"], ImportBatch.SourceType.GATEWAY)
+        self.assertEqual(res.data["file_name"], "valid_gw.csv")
+        self.assertEqual(res.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(res.data["total_records"], 3)
+        self.assertEqual(res.data["successful_records"], 3)
+        self.assertEqual(res.data["failed_records"], 0)
+        self.assertEqual(res.data["transactions_created"], 3)
+        self.assertTrue(res.data["is_eligible_for_reconciliation"])
+        self.assertEqual(res.data["errors"], [])
+
+        batch = ImportBatch.objects.get(pk=res.data["batch_id"])
+        self.assertEqual(batch.uploaded_by_id, self.finance.id)
+        txns = GatewayTransaction.objects.filter(import_batch=batch).order_by("gateway_transaction_id")
+        self.assertEqual(txns.count(), 3)
+        for txn in txns:
+            self.assertEqual(txn.created_by_id, self.finance.id)
+            self.assertEqual(txn.import_batch_id, batch.id)
+        self.assertEqual(txns.get(gateway_transaction_id="GW-002").amount, Decimal("250.50"))
+        self.assertEqual(txns.get(gateway_transaction_id="GW-003").amount, Decimal("150.00"))
+
+        self.assertEqual(AuditLog.objects.filter(action="IMPORT_STARTED", entity_id=str(batch.id)).count(), 1)
+        self.assertEqual(AuditLog.objects.filter(action="IMPORT_COMPLETED", entity_id=str(batch.id)).count(), 1)
+        self.assertEqual(AuditLog.objects.filter(action="GATEWAY_TRANSACTION_IMPORTED", entity_id=str(batch.id)).count(), 1)
+        self.assertEqual(AuditLog.objects.filter(action="GATEWAY_TRANSACTION_CREATED").count(), 3)
+
+        summary_res = self.client.get(reverse("import-batch-results", args=[batch.id]))
+        self.assertEqual(summary_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(summary_res.data["is_eligible_for_reconciliation"])
+
+        # Duplicate COMPLETED upload returns 409 and records IMPORT_DUPLICATE_REJECTED
+        dup_res = self._upload_csv(csv_body, filename="valid_gw.csv", token=self.fin_token)
+        self.assertEqual(dup_res.status_code, status.HTTP_409_CONFLICT)
+        self.assertTrue(AuditLog.objects.filter(action="IMPORT_DUPLICATE_REJECTED").exists())
+
+    def test_field_validation_duplicates_partial_zero_success_and_error_capping(self) -> None:
+        """Exhaustive Gateway row validation, DB/in-CSV duplicates, 0-success FAILED, and partial COMPLETED."""
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-EXIST",
+            order_id="ORD-GW-EXIST",
+            amount=Decimal("50.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+            created_by=self.admin,
+        )
+
+        zero_success_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                ",ORD-GW-V1,10.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # blank txn id
+                "GW-V2,,10.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # blank order id
+                "GW-V3,ORD-GW-V3,not_num,INR,SUCCESS,2026-12-01T10:30:00Z",  # invalid amount
+                "GW-V4,ORD-GW-V4,0.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # zero amount
+                "GW-V5,ORD-GW-V5,-5.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # negative amount
+                "GW-V6,ORD-GW-V6,NaN,INR,SUCCESS,2026-12-01T10:30:00Z",  # NaN
+                "GW-V7,ORD-GW-V7,Infinity,INR,SUCCESS,2026-12-01T10:30:00Z",  # Infinity
+                "GW-V8,ORD-GW-V8,10.555,INR,SUCCESS,2026-12-01T10:30:00Z",  # >2 decimals
+                "GW-V9,ORD-GW-V9,10.00,EUR,SUCCESS,2026-12-01T10:30:00Z",  # unsupported currency
+                "GW-V10,ORD-GW-V10,10.00,INR,REFUNDED,2026-12-01T10:30:00Z",  # invalid status
+                "GW-V11,ORD-GW-V11,10.00,INR,SUCCESS,not-a-date",  # invalid datetime
+                "GW-V12,ORD-GW-V12,10.00,INR,SUCCESS,2026-12-01T10:30:00",  # naive datetime
+                "GW-V13,ORD-GW-EXIST,10.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # existing DB order_id
+                "GW-EXIST,ORD-GW-V14,10.00,INR,SUCCESS,2026-12-01T10:30:00Z",  # existing DB gateway_txn_id
+                "GW-V15,ORD-GW-V15,10.00",  # incorrect column count
+                ",,,,,",  # empty row
+            ]
+        )
+        zero_res = self._upload_csv(zero_success_csv, filename="gw_zero_success.csv")
+        self.assertEqual(zero_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(zero_res.data["import_status"], ImportBatch.ImportStatus.FAILED)
+        self.assertEqual(zero_res.data["total_records"], 16)
+        self.assertEqual(zero_res.data["successful_records"], 0)
+        self.assertEqual(zero_res.data["failed_records"], 16)
+        self.assertEqual(zero_res.data["transactions_created"], 0)
+        self.assertFalse(zero_res.data["is_eligible_for_reconciliation"])
+        self.assertEqual(len(zero_res.data["errors"]), 16)
+        self.assertEqual(GatewayTransaction.objects.count(), 1)
+
+        # Partial import: valid rows before and after duplicate & invalid rows
+        partial_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                "GW-P1,ORD-GW-P1,120.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                "GW-P2,ORD-GW-P1,130.00,INR,SUCCESS,2026-12-01T10:35:00Z",  # dup order_id in CSV
+                "GW-P1,ORD-GW-P2,140.00,USD,PENDING,2026-12-01T10:40:00Z",  # dup txn_id in CSV
+                "GW-P3,ORD-GW-P3,200.00,USD,FAILED,2026-12-01T10:45:00Z",  # valid after failures
+                "GW-P4,ORD-GW-P4,0.00,INR,SUCCESS,2026-12-01T10:50:00Z",  # invalid
+            ]
+        )
+        part_res = self._upload_csv(partial_csv, filename="gw_partial.csv")
+        self.assertEqual(part_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(part_res.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(part_res.data["total_records"], 5)
+        self.assertEqual(part_res.data["successful_records"], 2)
+        self.assertEqual(part_res.data["failed_records"], 3)
+        self.assertEqual(part_res.data["transactions_created"], 2)
+        self.assertTrue(part_res.data["is_eligible_for_reconciliation"])
+        self.assertIsNotNone(part_res.data["warning"])
+        self.assertTrue(GatewayTransaction.objects.filter(gateway_transaction_id="GW-P1", order_id="ORD-GW-P1").exists())
+        self.assertTrue(GatewayTransaction.objects.filter(gateway_transaction_id="GW-P3", order_id="ORD-GW-P3").exists())
+
+        # Bounded error details capped at settings.MAX_IMPORT_ERROR_DETAILS (20)
+        cap_rows = [self.CSV_HEADER, "GW-CAP-OK,ORD-GW-CAP-OK,10.00,INR,SUCCESS,2026-12-01T10:30:00Z"]
+        for i in range(25):
+            cap_rows.append(f"GW-CAP-{i},ORD-GW-CAP-{i},-1.00,INR,SUCCESS,2026-12-01T10:30:00Z")
+        cap_res = self._upload_csv("\n".join(cap_rows), filename="gw_cap.csv")
+        self.assertEqual(cap_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(cap_res.data["failed_records"], 25)
+        self.assertEqual(len(cap_res.data["errors"]), settings.MAX_IMPORT_ERROR_DETAILS)
+
+    def test_unexpected_db_or_audit_failure_rolls_back_batch_and_allows_retry(self) -> None:
+        """Start audit failure, DB crash, row audit failure, and batch audit failure roll back cleanly."""
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+
+        # 1. IMPORT_STARTED audit failure leaves zero orphan PROCESSING batch
+        orig_audit_create = AuditLog.objects.create
+
+        def _fail_gw_start_audit(**kwargs):
+            if kwargs.get("action") == "IMPORT_STARTED":
+                raise RuntimeError("simulated gw start audit failure")
+            return orig_audit_create(**kwargs)
+
+        csv_start_fail = "\n".join(
+            [
+                self.CSV_HEADER,
+                "GW-START-FAIL,ORD-GW-SF-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+            ]
+        )
+        with patch("apps.users.audit_services.AuditLog.objects.create", side_effect=_fail_gw_start_audit):
+            with self.assertRaises(RuntimeError):
+                self._upload_csv(csv_start_fail, filename="gw_start_fail.csv")
+        self.assertFalse(ImportBatch.objects.filter(file_name="gw_start_fail.csv").exists())
+
+        # 2. DB failure on row 2 rolls back row 1 + audit logs, marks FAILED, and allows retry
+        csv_two = "\n".join(
+            [
+                self.CSV_HEADER,
+                "GW-RB-1,ORD-GW-RB-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                "GW-RB-2,ORD-GW-RB-2,200.00,USD,SUCCESS,2026-12-01T11:30:00Z",
+            ]
+        )
+        orig_save = GatewayTransaction.save
+        counter = {"n": 0}
+
+        def _crash_second_save(txn_self, *args, **kwargs):
+            counter["n"] += 1
+            if counter["n"] == 2:
+                raise DatabaseError("simulated GW DB failure on row 2")
+            return orig_save(txn_self, *args, **kwargs)
+
+        with patch.object(GatewayTransaction, "save", _crash_second_save):
+            with self.assertRaises(DatabaseError):
+                self._upload_csv(csv_two, filename="gw_crash.csv")
+
+        self.assertEqual(GatewayTransaction.objects.count(), 0)
+        self.assertEqual(AuditLog.objects.filter(action="GATEWAY_TRANSACTION_CREATED").count(), 0)
+        failed_batch = ImportBatch.objects.get(file_name="gw_crash.csv")
+        self.assertEqual(failed_batch.import_status, ImportBatch.ImportStatus.FAILED)
+
+        retry_res = self._upload_csv(csv_two, filename="gw_crash.csv")
+        self.assertEqual(retry_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(GatewayTransaction.objects.count(), 2)
+        self.assertEqual(ImportBatch.objects.filter(file_name="gw_crash.csv").count(), 2)
+
+        # 3. Row AuditLog failure rolls back entire batch
+        csv_row_audit = "\n".join(
+            [
+                self.CSV_HEADER,
+                "GW-AUD-1,ORD-GW-AUD-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                "GW-AUD-2,ORD-GW-AUD-2,110.00,INR,SUCCESS,2026-12-01T10:35:00Z",
+            ]
+        )
+        created_counter = {"n": 0}
+
+        def _fail_second_row_audit(**kwargs):
+            if kwargs.get("action") == "GATEWAY_TRANSACTION_CREATED":
+                created_counter["n"] += 1
+                if created_counter["n"] == 2:
+                    raise RuntimeError("simulated GW row AuditLog failure")
+            return orig_audit_create(**kwargs)
+
+        with patch("apps.users.audit_services.AuditLog.objects.create", side_effect=_fail_second_row_audit):
+            with self.assertRaises(RuntimeError):
+                self._upload_csv(csv_row_audit, filename="gw_row_audit_fail.csv")
+
+        self.assertFalse(GatewayTransaction.objects.filter(order_id__in=["ORD-GW-AUD-1", "ORD-GW-AUD-2"]).exists())
+        self.assertEqual(
+            ImportBatch.objects.get(file_name="gw_row_audit_fail.csv").import_status,
+            ImportBatch.ImportStatus.FAILED,
+        )
+
+        # 4. Batch-end AuditLog failure rolls back entire batch
+        csv_end_audit = "\n".join(
+            [
+                self.CSV_HEADER,
+                "GW-END-1,ORD-GW-END-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+            ]
+        )
+
+        def _fail_end_audit(**kwargs):
+            if kwargs.get("action") == "GATEWAY_TRANSACTION_IMPORTED":
+                raise RuntimeError("simulated GW batch-end AuditLog failure")
+            return orig_audit_create(**kwargs)
+
+        with patch("apps.users.audit_services.AuditLog.objects.create", side_effect=_fail_end_audit):
+            with self.assertRaises(RuntimeError):
+                self._upload_csv(csv_end_audit, filename="gw_end_audit_fail.csv")
+
+        self.assertFalse(GatewayTransaction.objects.filter(order_id="ORD-GW-END-1").exists())
+        self.assertEqual(
+            ImportBatch.objects.get(file_name="gw_end_audit_fail.csv").import_status,
+            ImportBatch.ImportStatus.FAILED,
+        )
+
+    def test_duplicate_lookup_query_count_remains_o1_across_batch_sizes(self) -> None:
+        """Duplicate prechecks execute in bounded bulk IN queries rather than N per-row EXISTS queries."""
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+
+        small_rows = [
+            self.CSV_HEADER,
+            *[
+                f"GW-Q-S-{i},ORD-GW-Q-S-{i},10.00,INR,SUCCESS,2026-12-01T10:30:00Z"
+                for i in range(3)
+            ],
+        ]
+        large_rows = [
+            self.CSV_HEADER,
+            *[
+                f"GW-Q-L-{i},ORD-GW-Q-L-{i},10.00,INR,SUCCESS,2026-12-01T10:30:00Z"
+                for i in range(20)
+            ],
+        ]
+
+        with CaptureQueriesContext(connection) as small_ctx:
+            small_res = self._upload_csv("\n".join(small_rows), filename="gw_small_q.csv")
+        self.assertEqual(small_res.status_code, status.HTTP_201_CREATED)
+
+        with CaptureQueriesContext(connection) as large_ctx:
+            large_res = self._upload_csv("\n".join(large_rows), filename="gw_large_q.csv")
+        self.assertEqual(large_res.status_code, status.HTTP_201_CREATED)
+
+        small_select_gw = [
+            q["sql"]
+            for q in small_ctx
+            if "SELECT" in q["sql"] and '"gateway_transactions"' in q["sql"]
+        ]
+        large_select_gw = [
+            q["sql"]
+            for q in large_ctx
+            if "SELECT" in q["sql"] and '"gateway_transactions"' in q["sql"]
+        ]
+        self.assertEqual(len(small_select_gw), 2)
+        self.assertEqual(len(large_select_gw), 2)
+
+
+class GatewayTransactionCsvConcurrencyAndRecoveryTests(APITransactionTestCase):
+    """Verify PostgreSQL savepoint UniqueViolation isolation, stale recovery, and reconciliation."""
+
+    CSV_HEADER = "gateway_transaction_id,order_id,amount,currency,payment_status,transaction_date"
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_superuser(
+            username="gw_conc_admin",
+            email="gw_conc_admin@example.com",
+            password="StrongPassword#2026",
+        )
+        self.finance = User.objects.create_user(
+            username="gw_conc_fin",
+            email="gw_conc_fin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.admin_token = Token.objects.create(user=self.admin)
+        self.fin_token = Token.objects.create(user=self.finance)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        self.upload_url = reverse("import-gateway-transactions")
+
+    def test_concurrent_unique_constraint_conflict_rolled_back_to_savepoint_only(self) -> None:
+        """Real PostgreSQL UniqueViolation inside a row savepoint rejects only that row, preserving siblings."""
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-RACE-1",
+            order_id="ORD-GW-RACE-1",
+            amount=Decimal("25.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+            created_by=self.admin,
+        )
+        csv_body = "\n".join(
+            [
+                self.CSV_HEADER,
+                "GW-OK-BEFORE,ORD-GW-OK-BEFORE,100.00,INR,SUCCESS,2026-12-01T10:00:00Z",
+                "GW-NEW-DUP-ORD,ORD-GW-RACE-1,50.00,INR,SUCCESS,2026-12-01T10:05:00Z",
+                "GW-RACE-1,ORD-GW-NEW-DUP-TXN,60.00,INR,SUCCESS,2026-12-01T10:10:00Z",
+                "GW-OK-AFTER,ORD-GW-OK-AFTER,200.00,USD,PENDING,2026-12-01T10:15:00Z",
+            ]
+        )
+        uploaded = SimpleUploadedFile("gw_race_unique.csv", csv_body.encode("utf-8"), content_type="text/csv")
+
+        with patch(
+            "apps.payments.gateway_import_services._fetch_existing_field_values",
+            return_value=set(),
+        ):
+            res = self.client.post(self.upload_url, {"file": uploaded}, format="multipart")
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        self.assertEqual(res.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(res.data["successful_records"], 2)
+        self.assertEqual(res.data["failed_records"], 2)
+        self.assertEqual(res.data["transactions_created"], 2)
+        self.assertTrue(GatewayTransaction.objects.filter(order_id="ORD-GW-OK-BEFORE").exists())
+        self.assertTrue(GatewayTransaction.objects.filter(order_id="ORD-GW-OK-AFTER").exists())
+
+    @override_settings(IMPORT_LOCK_TIMEOUT_MS=2000, STALE_IMPORT_AGE_MINUTES=5)
+    def test_paused_gateway_import_after_admin_stale_recovery_aborts_with_409_and_blocks_linked_recovery(
+        self,
+    ) -> None:
+        """Stale recovery interacts cleanly with GATEWAY batches: aborts paused worker with 409; blocks when linked."""
+        csv_body = "\n".join(
+            [
+                self.CSV_HEADER,
+                "GW-STALE-1,ORD-GW-STALE-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+            ]
+        )
+        csv_hash = hashlib.sha256(csv_body.encode("utf-8")).hexdigest()
+        original_select_for_update = ImportBatch.objects.select_for_update
+        hook_state = {"triggered": False, "recovery_status": None, "thread_error": None}
+
+        def _recover_on_thread() -> None:
+            try:
+                batch_obj = ImportBatch.objects.get(
+                    source_type=ImportBatch.SourceType.GATEWAY,
+                    file_hash=csv_hash,
+                    import_status=ImportBatch.ImportStatus.PROCESSING,
+                )
+                ImportBatch.objects.filter(pk=batch_obj.pk).update(
+                    uploaded_at=dj_timezone.now() - timedelta(minutes=10)
+                )
+                admin_client = APIClient()
+                admin_client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+                rec_res = admin_client.post(
+                    reverse("import-batch-mark-failed", args=[batch_obj.id]),
+                    {"reason": "Stale GATEWAY recovery check"},
+                    format="json",
+                )
+                hook_state["recovery_status"] = rec_res.status_code
+            except Exception as exc:  # pragma: no cover
+                hook_state["thread_error"] = exc
+            finally:
+                connections.close_all()
+
+        def _paused_select_for_update(*args, **kwargs):
+            if not hook_state["triggered"]:
+                hook_state["triggered"] = True
+                t = threading.Thread(target=_recover_on_thread)
+                t.start()
+                t.join(timeout=10)
+            return original_select_for_update(*args, **kwargs)
+
+        uploaded = SimpleUploadedFile("paused_gw.csv", csv_body.encode("utf-8"), content_type="text/csv")
+        with patch(
+            "apps.payments.transaction_import_services.ImportBatch.objects.select_for_update",
+            side_effect=_paused_select_for_update,
+        ):
+            res = self.client.post(self.upload_url, {"file": uploaded}, format="multipart")
+
+        self.assertIsNone(hook_state["thread_error"])
+        self.assertEqual(hook_state["recovery_status"], status.HTTP_200_OK)
+        self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+        self.assertFalse(GatewayTransaction.objects.filter(order_id="ORD-GW-STALE-1").exists())
+
+        # Linked GatewayTransaction blocks Admin stale recovery -> 409 Conflict
+        linked_batch = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="linked_gw.csv",
+            file_hash=hashlib.sha256(b"linked-gw").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        ImportBatch.objects.filter(pk=linked_batch.pk).update(
+            uploaded_at=dj_timezone.now() - timedelta(minutes=10)
+        )
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-LINKED-BLK",
+            order_id="ORD-GW-LINKED-BLK",
+            amount=Decimal("40.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+            import_batch=linked_batch,
+            created_by=self.finance,
+        )
+        admin_client = APIClient()
+        admin_client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+        blk_res = admin_client.post(
+            reverse("import-batch-mark-failed", args=[linked_batch.id]),
+            {},
+            format="json",
+        )
+        self.assertEqual(blk_res.status_code, status.HTTP_409_CONFLICT)
+
+    def test_completed_gateway_csv_batch_participates_in_reconciliation(self) -> None:
+        """Eligible COMPLETED GATEWAY CSV batch links records properly and participates in reconciliation."""
+        from apps.reconciliation.models import ReconciliationResult, ReconciliationRun
+        from apps.reconciliation.services import trigger_reconciliation
+
+        bus_csv = "\n".join(
+            [
+                "business_transaction_id,order_id,amount,currency,payment_status,transaction_date",
+                "BUS-GW-REC-1,ORD-GW-REC-1,100.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+            ]
+        )
+        bus_res = self.client.post(
+            reverse("import-business-transactions"),
+            {"file": SimpleUploadedFile("e2e_rec_bus_for_gw.csv", bus_csv.encode("utf-8"), content_type="text/csv")},
+            format="multipart",
+        )
+        self.assertEqual(bus_res.status_code, status.HTTP_201_CREATED, bus_res.data)
+
+        gw_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                "GW-REC-E2E-2,ORD-GW-REC-1,100.00,INR,SUCCESS,2026-12-01T10:31:00Z",
+            ]
+        )
+        gw_upload = SimpleUploadedFile("e2e_rec_gw.csv", gw_csv.encode("utf-8"), content_type="text/csv")
+        gw_res = self.client.post(self.upload_url, {"file": gw_upload}, format="multipart")
+        self.assertEqual(gw_res.status_code, status.HTTP_201_CREATED, gw_res.data)
+        self.assertTrue(gw_res.data["is_eligible_for_reconciliation"])
+
+        run = trigger_reconciliation(user=self.finance)
+        self.assertEqual(run.run_status, ReconciliationRun.RunStatus.COMPLETED)
+        self.assertEqual(run.business_batch_count, 1)
+        self.assertEqual(run.gateway_batch_count, 1)
+        result = ReconciliationResult.objects.get(reconciliation_run=run, order_id="ORD-GW-REC-1")
+        self.assertEqual(result.payment_match_status, ReconciliationResult.PaymentMatchStatus.MATCHED)
+        self.assertEqual(result.business_transaction.import_batch_id, bus_res.data["batch_id"])
+        self.assertEqual(result.gateway_transaction.import_batch_id, gw_res.data["batch_id"])

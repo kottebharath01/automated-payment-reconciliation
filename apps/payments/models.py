@@ -181,8 +181,8 @@ class BasePaymentTransaction(ImmutableSourceModelMixin, models.Model):
     class Meta:
         abstract = True
 
-    def clean(self) -> None:
-        """Run full domain validation for identifiers, amount, currency, status, date, and batch."""
+    def _validate_domain_invariants(self, *, allow_processing_batch: bool = False) -> None:
+        """Validate identifiers, amount, currency, status, datetime, and batch invariants."""
         super().clean()
         errors: dict[str, list[str]] = {}
 
@@ -233,7 +233,21 @@ class BasePaymentTransaction(ImmutableSourceModelMixin, models.Model):
             errors["transaction_date"] = exc.messages
 
         import_batch = getattr(self, "import_batch", None)
-        if import_batch is not None and self.EXPECTED_IMPORT_SOURCE_TYPE:
+        if allow_processing_batch:
+            if import_batch is None:
+                errors["import_batch"] = ["An active PROCESSING ImportBatch is required."]
+            elif self.EXPECTED_IMPORT_SOURCE_TYPE:
+                if import_batch.source_type != self.EXPECTED_IMPORT_SOURCE_TYPE:
+                    errors["import_batch"] = [
+                        f"ImportBatch #{import_batch.id} has source_type '{import_batch.source_type}', "
+                        f"expected '{self.EXPECTED_IMPORT_SOURCE_TYPE}'."
+                    ]
+                elif import_batch.import_status != ImportBatch.ImportStatus.PROCESSING:
+                    errors["import_batch"] = [
+                        f"ImportBatch #{import_batch.id} (status={import_batch.import_status}) "
+                        "must be PROCESSING for deferred-eligibility import."
+                    ]
+        elif import_batch is not None and self.EXPECTED_IMPORT_SOURCE_TYPE:
             try:
                 validate_import_batch_eligibility(
                     import_batch,
@@ -244,6 +258,19 @@ class BasePaymentTransaction(ImmutableSourceModelMixin, models.Model):
 
         if errors:
             raise DjangoValidationError(errors)
+
+    def clean(self) -> None:
+        """Run full domain validation for identifiers, amount, currency, status, date, and batch."""
+        self._validate_domain_invariants(allow_processing_batch=False)
+
+    def full_clean_for_processing_batch(self) -> None:
+        """
+        Enforce all field checks, BasePaymentTransaction.clean() domain invariants, and DB
+        constraints while intentionally deferring COMPLETED-batch eligibility during CSV import.
+        """
+        self.clean_fields()
+        self._validate_domain_invariants(allow_processing_batch=True)
+        self.validate_constraints()
 
 
 class BusinessTransaction(BasePaymentTransaction):

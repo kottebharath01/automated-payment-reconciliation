@@ -66,6 +66,44 @@ class BankSettlementUploadResultSerializer(ImportBatchResultSummarySerializer):
     errors = RowImportErrorSerializer(many=True, read_only=True)
 
 
+class PaymentTransactionCsvUploadSerializer(serializers.Serializer):
+    """Validate multipart upload fields with an explicit required CSV FileField."""
+
+    file = serializers.FileField(required=True, allow_null=False)
+
+    def validate(self, attrs: dict) -> dict:
+        if hasattr(self.initial_data, "keys"):
+            unexpected = sorted(set(self.initial_data.keys()) - set(self.fields.keys()))
+            if unexpected:
+                raise serializers.ValidationError(
+                    f"Unsupported field(s) provided: {', '.join(unexpected)}."
+                )
+        return attrs
+
+
+class PaymentTransactionUploadResultSerializer(ImportBatchResultSummarySerializer):
+    """Read-only response serializer for payment transaction CSV uploads."""
+
+    transactions_created = serializers.IntegerField(read_only=True)
+    errors = RowImportErrorSerializer(many=True, read_only=True)
+
+
+class BusinessTransactionCsvUploadSerializer(PaymentTransactionCsvUploadSerializer):
+    """Upload serializer for Business Transaction CSV uploads."""
+
+
+class BusinessTransactionUploadResultSerializer(PaymentTransactionUploadResultSerializer):
+    """Read-only response serializer for business transaction CSV uploads."""
+
+
+class GatewayTransactionCsvUploadSerializer(PaymentTransactionCsvUploadSerializer):
+    """Upload serializer for Gateway Transaction CSV uploads."""
+
+
+class GatewayTransactionUploadResultSerializer(PaymentTransactionUploadResultSerializer):
+    """Read-only response serializer for gateway transaction CSV uploads."""
+
+
 class MarkImportBatchFailedSerializer(serializers.Serializer):
     """Validate optional reason when an Admin marks a stale PROCESSING batch FAILED."""
 
