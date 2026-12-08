@@ -9,10 +9,16 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from psycopg import errors as psycopg_errors
 from rest_framework.authtoken.models import Token
-from rest_framework.exceptions import AuthenticationFailed, ValidationError
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied, ValidationError
 
 from apps.users.audit_services import record_audit_log
 from apps.users.models import User
+from apps.users.permissions import (
+    CanManageTargetUser,
+    IsAdminRole,
+    _has_active_role,
+    can_manage_target_user,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +26,58 @@ USER_UNIQUE_CONSTRAINT_ERRORS = {
     "users_username_key": ("username", "A user with this username already exists."),
     "users_email_key": ("email", "A user with this email already exists."),
 }
+
+
+def _extract_valid_actor_pk(acting_admin: Any) -> Any:
+    """Validate basic actor preconditions and return the persisted User primary key."""
+    if (
+        acting_admin is None
+        or not isinstance(acting_admin, User)
+        or not getattr(acting_admin, "is_authenticated", False)
+    ):
+        raise PermissionDenied(IsAdminRole.message)
+
+    actor_pk = getattr(acting_admin, "pk", None)
+    if actor_pk is None:
+        raise PermissionDenied(IsAdminRole.message)
+    return actor_pk
+
+
+def _validate_admin_record(actor: User | None) -> User:
+    """Verify a fresh database User record is active and holds the ADMIN role."""
+    if not _has_active_role(actor, (User.Role.ADMIN,)):
+        raise PermissionDenied(IsAdminRole.message)
+    return actor
+
+
+def _require_admin_actor(acting_admin: Any, *, lock: bool = False) -> User:
+    """Fetch and validate the acting ADMIN user's current database record."""
+    actor_pk = _extract_valid_actor_pk(acting_admin)
+    queryset = User.objects.select_for_update() if lock else User.objects
+    current_actor = queryset.filter(pk=actor_pk).first()
+    return _validate_admin_record(current_actor)
+
+
+def _lock_admin_actor_and_target(
+    *, acting_admin: Any, target_user: User
+) -> tuple[User, User]:
+    """Lock actor and target User rows in PK order inside atomic(), validating the actor."""
+    actor_pk = _extract_valid_actor_pk(acting_admin)
+    target_pk = getattr(target_user, "pk", None)
+    if target_pk is None:
+        _require_admin_actor(acting_admin, lock=True)
+        raise User.DoesNotExist("Target user does not exist.")
+
+    lock_pks = sorted({actor_pk, target_pk})
+    locked_users = {
+        user.pk: user
+        for user in User.objects.select_for_update().filter(pk__in=lock_pks).order_by("pk")
+    }
+    validated_admin = _validate_admin_record(locked_users.get(actor_pk))
+    locked_target = locked_users.get(target_pk)
+    if locked_target is None:
+        raise User.DoesNotExist("User matching query does not exist.")
+    return validated_admin, locked_target
 
 
 def _to_drf_validation_error(exc: DjangoValidationError) -> ValidationError:
@@ -89,6 +147,7 @@ def logout_user(*, user: User) -> None:
 
 def create_finance_user(*, acting_admin: User, validated_data: dict) -> User:
     """Create a new FINANCE user preserving manager invariants and concurrency safety."""
+    _require_admin_actor(acting_admin)
     raw_username = validated_data.get("username")
     if not isinstance(raw_username, str) or not raw_username.strip():
         raise ValidationError({"username": ["Username cannot be blank."]})
@@ -127,6 +186,7 @@ def create_finance_user(*, acting_admin: User, validated_data: dict) -> User:
     # Catch IntegrityError outside transaction.atomic() so failed inserts roll back cleanly.
     try:
         with transaction.atomic():
+            validated_admin = _require_admin_actor(acting_admin, lock=True)
             new_user = User.objects.create_user(
                 username=cleaned_username,
                 email=cleaned_email,
@@ -138,11 +198,11 @@ def create_finance_user(*, acting_admin: User, validated_data: dict) -> User:
                 is_superuser=False,
             )
             record_audit_log(
-                user=acting_admin,
+                user=validated_admin,
                 action="USER_CREATED",
                 entity_type="USER",
                 entity_id=new_user.id,
-                description=f"Admin '{acting_admin.username}' created FINANCE user '{new_user.username}'.",
+                description=f"Admin '{validated_admin.username}' created FINANCE user '{new_user.username}'.",
                 metadata={"created_username": new_user.username, "role": new_user.role},
             )
     except IntegrityError as exc:
@@ -151,7 +211,7 @@ def create_finance_user(*, acting_admin: User, validated_data: dict) -> User:
 
     logger.info(
         "Admin '%s' created FINANCE user '%s' (id=%s).",
-        acting_admin.username,
+        validated_admin.username,
         new_user.username,
         new_user.id,
     )
@@ -160,9 +220,15 @@ def create_finance_user(*, acting_admin: User, validated_data: dict) -> User:
 
 def update_user_profile(*, acting_admin: User, target_user: User, validated_data: dict) -> User:
     """Update permitted profile fields with row locking, model validation, and audit logging."""
+    _extract_valid_actor_pk(acting_admin)
     try:
         with transaction.atomic():
-            locked_user = User.objects.select_for_update().get(pk=target_user.pk)
+            validated_admin, locked_user = _lock_admin_actor_and_target(
+                acting_admin=acting_admin,
+                target_user=target_user,
+            )
+            if not can_manage_target_user(validated_admin, locked_user):
+                raise PermissionDenied(CanManageTargetUser.message)
             changed_fields: list[str] = []
 
             for field in ("first_name", "last_name", "email"):
@@ -189,11 +255,11 @@ def update_user_profile(*, acting_admin: User, target_user: User, validated_data
 
             locked_user.save(update_fields=changed_fields)
             record_audit_log(
-                user=acting_admin,
+                user=validated_admin,
                 action="USER_UPDATED",
                 entity_type="USER",
                 entity_id=locked_user.id,
-                description=f"Admin '{acting_admin.username}' updated user '{locked_user.username}'.",
+                description=f"Admin '{validated_admin.username}' updated user '{locked_user.username}'.",
                 metadata={"updated_fields": changed_fields},
             )
     except IntegrityError as exc:
@@ -202,7 +268,7 @@ def update_user_profile(*, acting_admin: User, target_user: User, validated_data
 
     logger.info(
         "Admin '%s' updated user '%s' fields=%s.",
-        acting_admin.username,
+        validated_admin.username,
         locked_user.username,
         changed_fields,
     )
@@ -252,36 +318,47 @@ def get_users_queryset(
 def set_user_active_status(
     *, acting_admin: User, target_user: User, is_active: bool
 ) -> User:
-    """Activate or deactivate a user account, revoking tokens on deactivation."""
-    if not is_active and acting_admin.id == target_user.id:
-        raise ValidationError({"detail": "You cannot deactivate your own account."})
-
-    if target_user.is_active == is_active:
-        state_label = "active" if is_active else "inactive"
-        raise ValidationError({"detail": f"User '{target_user.username}' is already {state_label}."})
+    """Activate or deactivate a user account safely under row lock, revoking tokens on deactivation."""
+    _extract_valid_actor_pk(acting_admin)
 
     action = "USER_ACTIVATED" if is_active else "USER_DEACTIVATED"
     verb = "activated" if is_active else "deactivated"
 
     with transaction.atomic():
-        target_user.is_active = is_active
-        target_user.save(update_fields=["is_active"])
+        validated_admin, locked_user = _lock_admin_actor_and_target(
+            acting_admin=acting_admin,
+            target_user=target_user,
+        )
+        if not can_manage_target_user(validated_admin, locked_user):
+            raise PermissionDenied(CanManageTargetUser.message)
+
+        if not is_active and validated_admin.id == locked_user.id:
+            raise ValidationError({"detail": "You cannot deactivate your own account."})
+
+        if locked_user.is_active == is_active:
+            state_label = "active" if is_active else "inactive"
+            raise ValidationError(
+                {"detail": f"User '{locked_user.username}' is already {state_label}."}
+            )
+
+        locked_user.is_active = is_active
+        locked_user.save(update_fields=["is_active"])
         if not is_active:
-            Token.objects.filter(user=target_user).delete()
+            Token.objects.filter(user=locked_user).delete()
         record_audit_log(
-            user=acting_admin,
+            user=validated_admin,
             action=action,
             entity_type="USER",
-            entity_id=target_user.id,
-            description=f"Admin '{acting_admin.username}' {verb} user '{target_user.username}'.",
-            metadata={"target_username": target_user.username, "is_active": is_active},
+            entity_id=locked_user.id,
+            description=f"Admin '{validated_admin.username}' {verb} user '{locked_user.username}'.",
+            metadata={"target_username": locked_user.username, "is_active": is_active},
         )
 
     logger.info(
         "Admin '%s' %s user '%s' (id=%s).",
-        acting_admin.username,
+        validated_admin.username,
         verb,
-        target_user.username,
-        target_user.id,
+        locked_user.username,
+        locked_user.id,
     )
-    return target_user
+    return locked_user

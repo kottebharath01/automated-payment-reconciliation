@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.users.models import User
-from apps.users.permissions import IsAdminRole
+from apps.users.permissions import CanManageTargetUser, IsAdminRole
 from apps.users.serializers import (
     CreateFinanceUserSerializer,
     LoginSerializer,
@@ -109,7 +109,7 @@ class UserListCreateView(APIView):
 class UserDetailUpdateView(APIView):
     """Retrieve or update permitted fields on a user account (ADMIN only)."""
 
-    permission_classes = [IsAdminRole]
+    permission_classes = [IsAdminRole, CanManageTargetUser]
 
     def get(self, request: Request, pk: int) -> Response:
         target_user = get_object_or_404(User, pk=pk)
@@ -117,6 +117,7 @@ class UserDetailUpdateView(APIView):
 
     def patch(self, request: Request, pk: int) -> Response:
         target_user = get_object_or_404(User, pk=pk)
+        self.check_object_permissions(request, target_user)
         serializer = UpdateUserSerializer(target_user, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         updated_user = update_user_profile(
@@ -130,10 +131,11 @@ class UserDetailUpdateView(APIView):
 class UserActivateView(APIView):
     """Activate a deactivated user account (ADMIN only)."""
 
-    permission_classes = [IsAdminRole]
+    permission_classes = [IsAdminRole, CanManageTargetUser]
 
     def post(self, request: Request, pk: int) -> Response:
         target_user = get_object_or_404(User, pk=pk)
+        self.check_object_permissions(request, target_user)
         updated_user = set_user_active_status(
             acting_admin=request.user,
             target_user=target_user,
@@ -145,10 +147,11 @@ class UserActivateView(APIView):
 class UserDeactivateView(APIView):
     """Deactivate an active user account and revoke its API token (ADMIN only)."""
 
-    permission_classes = [IsAdminRole]
+    permission_classes = [IsAdminRole, CanManageTargetUser]
 
     def post(self, request: Request, pk: int) -> Response:
         target_user = get_object_or_404(User, pk=pk)
+        self.check_object_permissions(request, target_user)
         updated_user = set_user_active_status(
             acting_admin=request.user,
             target_user=target_user,

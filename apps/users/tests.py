@@ -5,13 +5,14 @@ import copy
 import io
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.admin.sites import AdminSite
-from django.contrib.auth.models import Group, Permission
+from django.contrib.auth.models import AnonymousUser, Group, Permission
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, connections, transaction
@@ -26,7 +27,11 @@ from django.urls import reverse
 from django.utils import timezone as dj_timezone
 from rest_framework import status
 from rest_framework.authtoken.models import Token
-from rest_framework.exceptions import ParseError, ValidationError as DRFValidationError
+from rest_framework.exceptions import (
+    ParseError,
+    PermissionDenied as DRFPermissionDenied,
+    ValidationError as DRFValidationError,
+)
 from rest_framework.test import APITestCase
 from rest_framework.throttling import SimpleRateThrottle
 
@@ -35,7 +40,11 @@ from apps.users.admin import AuditLogAdmin, CustomUserAdmin
 from apps.users.audit_services import record_audit_log
 from apps.users.models import AuditLog, User
 from apps.users.permissions import IsAdminOrFinanceRole
-from apps.users.services import create_finance_user, update_user_profile
+from apps.users.services import (
+    create_finance_user,
+    set_user_active_status,
+    update_user_profile,
+)
 
 
 class UserModelAndAuditLogTests(TestCase):
@@ -297,6 +306,27 @@ class AuthenticationAPITests(APITestCase):
         response = self.client.post(reverse("auth-login"), {}, format="json")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_login_rejects_unsupported_fields_without_authenticating(self) -> None:
+        """Extra fields on POST /api/auth/login/ return 400 without issuing token or login audit."""
+        audit_before = AuditLog.objects.filter(action="USER_LOGIN").count()
+        response = self.client.post(
+            reverse("auth-login"),
+            {
+                "username": "finance_user",
+                "password": "FinanceStrongPassword#2026",
+                "extra_flag": True,
+                "device_id": "abc",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("non_field_errors", response.data)
+        self.assertIn("device_id, extra_flag", str(response.data["non_field_errors"]))
+        self.assertFalse(Token.objects.filter(user=self.finance_user).exists())
+        self.finance_user.refresh_from_db()
+        self.assertIsNone(self.finance_user.last_login)
+        self.assertEqual(AuditLog.objects.filter(action="USER_LOGIN").count(), audit_before)
+
     def test_logout_revokes_token_and_logs_audit(self) -> None:
         """Logout deletes the DRF token and prevents subsequent token use."""
         token = Token.objects.create(user=self.finance_user)
@@ -427,6 +457,7 @@ class UserManagementAPITests(APITestCase):
             format="json",
         )
         self.assertEqual(weak_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("password", weak_resp.data)
 
         dup_resp = self.client.post(
             reverse("user-list-create"),
@@ -438,6 +469,225 @@ class UserManagementAPITests(APITestCase):
             format="json",
         )
         self.assertEqual(dup_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_create_user_enforces_password_attribute_similarity_and_preserves_restricted_field_checks(
+        self,
+    ) -> None:
+        """Passwords similar to username, email, first_name, or last_name fail with 400 under password."""
+        self._auth_as(self.admin_token)
+        users_url = reverse("user-list-create")
+        user_count_before = User.objects.count()
+
+        similar_cases = [
+            (
+                "username",
+                {
+                    "username": "karthik_verma",
+                    "email": "other.person@example.com",
+                    "first_name": "Arjun",
+                    "last_name": "Rao",
+                    "password": "karthik_verma99",
+                },
+            ),
+            (
+                "email",
+                {
+                    "username": "ops_alpha_1",
+                    "email": "deepaksharma@finrecon.org",
+                    "first_name": "Arjun",
+                    "last_name": "Rao",
+                    "password": "DeepakSharma#1",
+                },
+            ),
+            (
+                "first_name",
+                {
+                    "username": "ops_beta_2",
+                    "email": "beta.ops@example.com",
+                    "first_name": "Chandrasekhar",
+                    "last_name": "Nair",
+                    "password": "Chandrasekhar#1",
+                },
+            ),
+            (
+                "last_name",
+                {
+                    "username": "ops_gamma_3",
+                    "email": "gamma.ops@example.com",
+                    "first_name": "Rohan",
+                    "last_name": "Subramanian",
+                    "password": "Subramanian#1",
+                },
+            ),
+        ]
+
+        for attr_name, payload in similar_cases:
+            resp = self.client.post(users_url, payload, format="json")
+            self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, attr_name)
+            self.assertIn("password", resp.data, attr_name)
+            self.assertFalse(
+                User.objects.filter(username=payload["username"]).exists(),
+                attr_name,
+            )
+
+        self.assertEqual(User.objects.count(), user_count_before)
+
+        # Restricted-field protection remains effective even when password is weak or similar
+        for bad_pw in ("123", "escalate_sim99"):
+            restricted_resp = self.client.post(
+                users_url,
+                {
+                    "username": "escalate_sim",
+                    "email": "escalate_sim@example.com",
+                    "password": bad_pw,
+                    "role": "ADMIN",
+                },
+                format="json",
+            )
+            self.assertEqual(restricted_resp.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertFalse(User.objects.filter(username="escalate_sim").exists())
+
+        # Strong password unrelated to user attributes succeeds with 201 Created
+        ok_resp = self.client.post(
+            users_url,
+            {
+                "username": "ops_delta_4",
+                "email": "delta.ops@example.com",
+                "first_name": "Rohan",
+                "last_name": "Nair",
+                "password": "V9$kLm!qZr8#Tx2",
+            },
+            format="json",
+        )
+        self.assertEqual(ok_resp.status_code, status.HTTP_201_CREATED, ok_resp.data)
+        created_user = User.objects.get(username="ops_delta_4")
+        self.assertTrue(created_user.check_password("V9$kLm!qZr8#Tx2"))
+
+    def test_create_user_username_normalization_whitespace_nfkc_length_and_case(self) -> None:
+        """Create API trims outer whitespace, applies NFKC, enforces max length, and preserves case."""
+        self._auth_as(self.admin_token)
+        users_url = reverse("user-list-create")
+
+        # A. Outer whitespace is trimmed and stored cleanly
+        trimmed_resp = self.client.post(
+            users_url,
+            {
+                "username": "  trimmed_fin  ",
+                "email": "trimmed.fin@example.com",
+                "password": "V9$kLm!qZr8#Tx2",
+            },
+            format="json",
+        )
+        self.assertEqual(trimmed_resp.status_code, status.HTTP_201_CREATED, trimmed_resp.data)
+        self.assertEqual(trimmed_resp.data["username"], "trimmed_fin")
+        self.assertTrue(User.objects.filter(username="trimmed_fin").exists())
+
+        # B. Whitespace-only username is rejected with 400 and creates no user
+        count_before_blank = User.objects.count()
+        for blank_username in ("   ", " \t\n "):
+            blank_resp = self.client.post(
+                users_url,
+                {
+                    "username": blank_username,
+                    "email": "blank.user@example.com",
+                    "password": "V9$kLm!qZr8#Tx2",
+                },
+                format="json",
+            )
+            self.assertEqual(blank_resp.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertIn("username", blank_resp.data)
+        self.assertEqual(User.objects.count(), count_before_blank)
+        self.assertFalse(User.objects.filter(email="blank.user@example.com").exists())
+
+        # C. Unicode compatibility characters normalize via NFKC ("ａｌｉｃｅ" -> "alice")
+        nfkc_resp = self.client.post(
+            users_url,
+            {
+                "username": "\uff41\uff4c\uff49\uff43\uff45",
+                "email": "alice.nfkc@example.com",
+                "password": "V9$kLm!qZr8#Tx2",
+            },
+            format="json",
+        )
+        self.assertEqual(nfkc_resp.status_code, status.HTTP_201_CREATED, nfkc_resp.data)
+        self.assertEqual(nfkc_resp.data["username"], "alice")
+        self.assertTrue(User.objects.filter(username="alice").exists())
+        self.assertFalse(User.objects.filter(username="\uff41\uff4c\uff49\uff43\uff45").exists())
+
+        # D. NFKC-equivalent duplicate ("ａｌｉｃｅ" when "alice" exists) fails with 400 under username
+        count_before_dup = User.objects.count()
+        dup_nfkc_resp = self.client.post(
+            users_url,
+            {
+                "username": "\uff41\uff4c\uff49\uff43\uff45",
+                "email": "alice.dup@example.com",
+                "password": "V9$kLm!qZr8#Tx2",
+            },
+            format="json",
+        )
+        self.assertEqual(dup_nfkc_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("username", dup_nfkc_resp.data)
+        self.assertEqual(User.objects.filter(username="alice").count(), 1)
+        self.assertEqual(User.objects.count(), count_before_dup)
+        self.assertFalse(User.objects.filter(email="alice.dup@example.com").exists())
+
+        # E. Case is preserved (no lowercasing)
+        case_resp = self.client.post(
+            users_url,
+            {
+                "username": "Finance_Operator",
+                "email": "finance.operator@example.com",
+                "password": "V9$kLm!qZr8#Tx2",
+            },
+            format="json",
+        )
+        self.assertEqual(case_resp.status_code, status.HTTP_201_CREATED, case_resp.data)
+        self.assertEqual(case_resp.data["username"], "Finance_Operator")
+        self.assertTrue(User.objects.filter(username="Finance_Operator").exists())
+
+        # F. Post-NFKC length > 150 fails under username even if raw length <= 150 (76 * "ﬁ" -> 152 chars)
+        count_before_long = User.objects.count()
+        over_limit_raw = "\ufb01" * 76
+        self.assertLessEqual(len(over_limit_raw), 150)
+        long_resp = self.client.post(
+            users_url,
+            {
+                "username": over_limit_raw,
+                "email": "too.long.nfkc@example.com",
+                "password": "V9$kLm!qZr8#Tx2",
+            },
+            format="json",
+        )
+        self.assertEqual(long_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("username", long_resp.data)
+        self.assertEqual(User.objects.count(), count_before_long)
+        self.assertFalse(User.objects.filter(email="too.long.nfkc@example.com").exists())
+
+    def test_create_user_password_similarity_uses_normalized_username(self) -> None:
+        """Fix 4 password similarity checks compare against the NFKC-normalized username."""
+        self._auth_as(self.admin_token)
+        users_url = reverse("user-list-create")
+        count_before = User.objects.count()
+
+        similarity_cases = [
+            {
+                "username": "\ufb01nance_ops",
+                "email": "ligature.ops@example.com",
+                "password": "finance_ops#2026",
+            },
+            {
+                "username": "\uff41\uff4c\uff49\uff43\uff45_\uff4f\uff50\uff53",
+                "email": "fullwidth.ops@example.com",
+                "password": "alice_ops#2026",
+            },
+        ]
+        for payload in similarity_cases:
+            resp = self.client.post(users_url, payload, format="json")
+            self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, payload["username"])
+            self.assertIn("password", resp.data, payload["username"])
+            self.assertFalse(User.objects.filter(email=payload["email"]).exists())
+
+        self.assertEqual(User.objects.count(), count_before)
 
     def test_finance_user_forbidden_from_all_user_management_endpoints(self) -> None:
         """FINANCE users receive 403 Forbidden on all user management APIs."""
@@ -637,6 +887,124 @@ class UserManagementAPITests(APITestCase):
         )
         self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_create_user_rejects_unknown_and_readonly_fields(self) -> None:
+        """POST /api/users/ rejects unknown and read-only fields with 400 and preserves minimal valid creation."""
+        self._auth_as(self.admin_token)
+        users_url = reverse("user-list-create")
+        user_count_before = User.objects.count()
+        audit_count_before = AuditLog.objects.filter(action="USER_CREATED").count()
+
+        base_payload = {
+            "username": "unknown_field_target",
+            "email": "unknown_field_target@example.com",
+            "password": "StrongUnrelatedPassword#2026",
+        }
+        rejected_cases = [
+            ({"firstName": "Ravi"}, "firstName"),
+            ({"unknown_flag": True}, "unknown_flag"),
+            ({"id": 999}, "id"),
+            ({"date_joined": "2026-01-01T00:00:00Z"}, "date_joined"),
+            (
+                {"firstName": "Ravi", "unknown_flag": True, "id": 999},
+                "firstName, id, unknown_flag",
+            ),
+        ]
+        for extra_fields, expected_fragment in rejected_cases:
+            resp = self.client.post(users_url, {**base_payload, **extra_fields}, format="json")
+            self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, extra_fields)
+            self.assertIn("non_field_errors", resp.data, extra_fields)
+            self.assertIn(expected_fragment, str(resp.data["non_field_errors"]), extra_fields)
+
+        self.assertFalse(User.objects.filter(username="unknown_field_target").exists())
+        self.assertEqual(User.objects.count(), user_count_before)
+        self.assertEqual(AuditLog.objects.filter(action="USER_CREATED").count(), audit_count_before)
+
+        # Omitting optional first_name and last_name remains valid (201 Created)
+        minimal_resp = self.client.post(users_url, base_payload, format="json")
+        self.assertEqual(minimal_resp.status_code, status.HTTP_201_CREATED, minimal_resp.data)
+        self.assertEqual(minimal_resp.data["first_name"], "")
+        self.assertEqual(minimal_resp.data["last_name"], "")
+
+    def test_update_user_rejects_unknown_readonly_and_disallowed_fields(self) -> None:
+        """PATCH /api/users/<pk>/ rejects unknown, read-only, and disallowed fields and preserves valid/empty PATCH."""
+        self._auth_as(self.admin_token)
+        detail_url = reverse("user-detail-update", args=[self.finance_user.id])
+        orig_email = self.finance_user.email
+        orig_first = self.finance_user.first_name
+        orig_last = self.finance_user.last_name
+        orig_role = self.finance_user.role
+        orig_active = self.finance_user.is_active
+        audit_before = AuditLog.objects.filter(
+            action="USER_UPDATED",
+            entity_id=str(self.finance_user.id),
+        ).count()
+
+        unknown_payloads = [
+            ({"firstName": "Typo"}, "firstName"),
+            ({"first_name": "ValidButWithExtra", "unknown_flag": True}, "unknown_flag"),
+            ({"id": 9999}, "id"),
+            ({"date_joined": "2026-01-01T00:00:00Z"}, "date_joined"),
+            (
+                {"id": 9999, "date_joined": "2026-01-01T00:00:00Z"},
+                "date_joined, id",
+            ),
+        ]
+        for payload, expected_fragment in unknown_payloads:
+            resp = self.client.patch(detail_url, payload, format="json")
+            self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, payload)
+            self.assertIn("non_field_errors", resp.data, payload)
+            self.assertIn(expected_fragment, str(resp.data["non_field_errors"]), payload)
+
+        disallowed_payloads = [
+            {"role": "ADMIN"},
+            {"is_staff": True},
+            {"is_superuser": True},
+            {"is_active": False},
+            {"username": "changed_username"},
+            {"password": "NewStrongPassword#2026"},
+        ]
+        for payload in disallowed_payloads:
+            resp = self.client.patch(detail_url, payload, format="json")
+            self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, payload)
+            self.assertIn("non_field_errors", resp.data, payload)
+
+        self.finance_user.refresh_from_db()
+        self.assertEqual(self.finance_user.email, orig_email)
+        self.assertEqual(self.finance_user.first_name, orig_first)
+        self.assertEqual(self.finance_user.last_name, orig_last)
+        self.assertEqual(self.finance_user.role, orig_role)
+        self.assertEqual(self.finance_user.is_active, orig_active)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action="USER_UPDATED",
+                entity_id=str(self.finance_user.id),
+            ).count(),
+            audit_before,
+        )
+
+        # Empty PATCH remains a clean 200 no-op without spurious AuditLog
+        empty_resp = self.client.patch(detail_url, {}, format="json")
+        self.assertEqual(empty_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action="USER_UPDATED",
+                entity_id=str(self.finance_user.id),
+            ).count(),
+            audit_before,
+        )
+
+        # Valid single-field PATCH still succeeds with 200 OK
+        single_resp = self.client.patch(detail_url, {"last_name": "Patel"}, format="json")
+        self.assertEqual(single_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(single_resp.data["last_name"], "Patel")
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action="USER_UPDATED",
+                entity_id=str(self.finance_user.id),
+            ).count(),
+            audit_before + 1,
+        )
+
     def test_admin_deactivate_revokes_token_and_reactivate_restores_access(self) -> None:
         """Deactivating revokes token immediately; reactivating restores login."""
         self._auth_as(self.admin_token)
@@ -696,6 +1064,471 @@ class UserManagementAPITests(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
         self.admin_user.refresh_from_db()
         self.assertTrue(self.admin_user.is_active)
+
+    def test_non_superuser_admin_cannot_modify_or_toggle_superuser_accounts(self) -> None:
+        """Non-superuser ADMIN receives 403 on PATCH/activate/deactivate targeting a superuser."""
+        non_super_admin = User.objects.create_user(
+            username="non_super_admin",
+            email="non_super_admin@example.com",
+            password="NonSuperAdminPassword#2026",
+            role=User.Role.ADMIN,
+            is_staff=False,
+            is_superuser=False,
+        )
+        non_super_token = Token.objects.create(user=non_super_admin)
+
+        inactive_superuser = User.objects.create_superuser(
+            username="inactive_superuser",
+            email="inactive_super@example.com",
+            password="InactiveSuperPassword#2026",
+            first_name="Locked",
+            last_name="Super",
+            is_active=False,
+        )
+
+        self._auth_as(non_super_token)
+        audit_count_before = AuditLog.objects.count()
+        orig_email = self.admin_user.email
+        orig_first = self.admin_user.first_name
+
+        # 1. Cannot PATCH active superuser profile (even with invalid/valid body -> 403)
+        patch_resp = self.client.patch(
+            reverse("user-detail-update", args=[self.admin_user.id]),
+            {"first_name": "Hijacked", "email": "hijacked@example.com"},
+            format="json",
+        )
+        self.assertEqual(patch_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+        invalid_patch_resp = self.client.patch(
+            reverse("user-detail-update", args=[self.admin_user.id]),
+            {"email": "not-an-email"},
+            format="json",
+        )
+        self.assertEqual(invalid_patch_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 2. Cannot deactivate active superuser (and token stays intact)
+        deact_resp = self.client.post(
+            reverse("user-deactivate", args=[self.admin_user.id])
+        )
+        self.assertEqual(deact_resp.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(Token.objects.filter(user=self.admin_user).exists())
+
+        # 3. Cannot activate inactive or active superuser (403 takes precedence over 400)
+        act_inactive_resp = self.client.post(
+            reverse("user-activate", args=[inactive_superuser.id])
+        )
+        self.assertEqual(act_inactive_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+        act_active_resp = self.client.post(
+            reverse("user-activate", args=[self.admin_user.id])
+        )
+        self.assertEqual(act_active_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 4. Superusers' state and audit logs remain completely unchanged
+        self.admin_user.refresh_from_db()
+        inactive_superuser.refresh_from_db()
+        self.assertEqual(self.admin_user.email, orig_email)
+        self.assertEqual(self.admin_user.first_name, orig_first)
+        self.assertTrue(self.admin_user.is_active)
+        self.assertFalse(inactive_superuser.is_active)
+        self.assertEqual(AuditLog.objects.count(), audit_count_before)
+
+        # 5. Service-layer calls directly enforce the same rule
+        with self.assertRaises(DRFPermissionDenied):
+            update_user_profile(
+                acting_admin=non_super_admin,
+                target_user=self.admin_user,
+                validated_data={"first_name": "ServiceBypass"},
+            )
+        with self.assertRaises(DRFPermissionDenied):
+            set_user_active_status(
+                acting_admin=non_super_admin,
+                target_user=self.admin_user,
+                is_active=False,
+            )
+        with self.assertRaises(DRFPermissionDenied):
+            set_user_active_status(
+                acting_admin=non_super_admin,
+                target_user=inactive_superuser,
+                is_active=True,
+            )
+        self.assertEqual(AuditLog.objects.count(), audit_count_before)
+
+        # 6. Peer non-superuser ADMIN management remains unchanged by this task
+        peer_admin = User.objects.create_user(
+            username="peer_non_super_admin",
+            email="peer_admin@example.com",
+            password="PeerAdminPassword#2026",
+            role=User.Role.ADMIN,
+            is_staff=False,
+            is_superuser=False,
+        )
+        peer_patch = self.client.patch(
+            reverse("user-detail-update", args=[peer_admin.id]),
+            {"first_name": "PeerUpdated"},
+            format="json",
+        )
+        self.assertEqual(peer_patch.status_code, status.HTTP_200_OK)
+        peer_deact = self.client.post(reverse("user-deactivate", args=[peer_admin.id]))
+        self.assertEqual(peer_deact.status_code, status.HTTP_200_OK)
+        peer_act = self.client.post(reverse("user-activate", args=[peer_admin.id]))
+        self.assertEqual(peer_act.status_code, status.HTTP_200_OK)
+
+    def test_superuser_can_update_and_toggle_other_superuser_accounts(self) -> None:
+        """Legitimate active superusers retain full PATCH/activate/deactivate access."""
+        other_superuser = User.objects.create_superuser(
+            username="other_superuser",
+            email="other_super@example.com",
+            password="OtherSuperPassword#2026",
+        )
+        other_token = Token.objects.create(user=other_superuser)
+
+        self._auth_as(self.admin_token)
+        patch_resp = self.client.patch(
+            reverse("user-detail-update", args=[other_superuser.id]),
+            {"first_name": "SuperUpdated", "email": "Other_Super_New@Example.com"},
+            format="json",
+        )
+        self.assertEqual(patch_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_resp.data["first_name"], "SuperUpdated")
+        self.assertEqual(patch_resp.data["email"], "other_super_new@example.com")
+
+        deact_resp = self.client.post(
+            reverse("user-deactivate", args=[other_superuser.id])
+        )
+        self.assertEqual(deact_resp.status_code, status.HTTP_200_OK)
+        self.assertFalse(deact_resp.data["is_active"])
+        self.assertFalse(Token.objects.filter(pk=other_token.pk).exists())
+
+        act_resp = self.client.post(
+            reverse("user-activate", args=[other_superuser.id])
+        )
+        self.assertEqual(act_resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(act_resp.data["is_active"])
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="USER_UPDATED",
+                entity_id=str(other_superuser.id),
+                user=self.admin_user,
+            ).exists()
+        )
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="USER_DEACTIVATED",
+                entity_id=str(other_superuser.id),
+                user=self.admin_user,
+            ).exists()
+        )
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="USER_ACTIVATED",
+                entity_id=str(other_superuser.id),
+                user=self.admin_user,
+            ).exists()
+        )
+
+    def test_service_functions_require_active_authenticated_admin_actor(self) -> None:
+        """create_finance_user, update_user_profile, and set_user_active_status reject non-ADMIN/inactive/unauthenticated actors."""
+        inactive_admin = User.objects.create_user(
+            username="svc_inactive_admin",
+            email="svc_inactive_admin@example.com",
+            password="InactiveAdminPassword#2026",
+            role=User.Role.ADMIN,
+            is_active=False,
+        )
+        non_admin_role_actor = User(
+            username="svc_viewer",
+            email="svc_viewer@example.com",
+            role="VIEWER",
+            is_active=True,
+        )
+        unauthenticated_admin = type(
+            "_UnauthAdmin",
+            (),
+            {"is_authenticated": False, "is_active": True, "role": User.Role.ADMIN},
+        )()
+
+        disallowed_actors = (
+            None,
+            AnonymousUser(),
+            unauthenticated_admin,
+            self.finance_user,
+            inactive_admin,
+            non_admin_role_actor,
+        )
+
+        user_count_before = User.objects.count()
+        audit_count_before = AuditLog.objects.count()
+        token_count_before = Token.objects.count()
+        orig_first_name = self.finance_user.first_name
+        orig_email = self.finance_user.email
+        orig_active = self.finance_user.is_active
+
+        for actor in disallowed_actors:
+            with self.assertRaises(DRFPermissionDenied):
+                create_finance_user(
+                    acting_admin=actor,
+                    validated_data={
+                        "username": "blocked_svc_fin",
+                        "email": "blocked_svc_fin@example.com",
+                        "password": "StrongSvcPassword#2026",
+                    },
+                )
+
+            with self.assertRaises(DRFPermissionDenied):
+                update_user_profile(
+                    acting_admin=actor,
+                    target_user=self.finance_user,
+                    validated_data={"first_name": "UnauthorizedEdit"},
+                )
+
+            with self.assertRaises(DRFPermissionDenied):
+                set_user_active_status(
+                    acting_admin=actor,
+                    target_user=self.finance_user,
+                    is_active=False,
+                )
+
+            with self.assertRaises(DRFPermissionDenied):
+                set_user_active_status(
+                    acting_admin=actor,
+                    target_user=inactive_admin,
+                    is_active=True,
+                )
+
+        self.finance_user.refresh_from_db()
+        inactive_admin.refresh_from_db()
+        self.assertEqual(User.objects.count(), user_count_before)
+        self.assertEqual(AuditLog.objects.count(), audit_count_before)
+        self.assertEqual(Token.objects.count(), token_count_before)
+        self.assertTrue(Token.objects.filter(pk=self.finance_token.pk).exists())
+        self.assertEqual(self.finance_user.first_name, orig_first_name)
+        self.assertEqual(self.finance_user.email, orig_email)
+        self.assertEqual(self.finance_user.is_active, orig_active)
+        self.assertFalse(inactive_admin.is_active)
+
+        # Active authenticated non-superuser ADMIN remains permitted for FINANCE targets
+        active_admin = User.objects.create_user(
+            username="svc_active_admin",
+            email="svc_active_admin@example.com",
+            password="ActiveAdminPassword#2026",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        created = create_finance_user(
+            acting_admin=active_admin,
+            validated_data={
+                "username": "allowed_svc_fin",
+                "email": "allowed_svc_fin@example.com",
+                "password": "StrongSvcPassword#2026",
+            },
+        )
+        self.assertEqual(created.role, User.Role.FINANCE)
+        updated = update_user_profile(
+            acting_admin=active_admin,
+            target_user=created,
+            validated_data={"first_name": "AllowedEdit"},
+        )
+        self.assertEqual(updated.first_name, "AllowedEdit")
+        created_token = Token.objects.create(user=created)
+        deactivated = set_user_active_status(
+            acting_admin=active_admin,
+            target_user=created,
+            is_active=False,
+        )
+        self.assertFalse(deactivated.is_active)
+        self.assertFalse(Token.objects.filter(pk=created_token.pk).exists())
+        reactivated = set_user_active_status(
+            acting_admin=active_admin,
+            target_user=deactivated,
+            is_active=True,
+        )
+        self.assertTrue(reactivated.is_active)
+
+    def test_set_user_active_status_rolls_back_on_audit_failure(self) -> None:
+        """AuditLog write failure during deactivation rolls back status and token deletion."""
+        audit_count_before = AuditLog.objects.count()
+
+        with patch(
+            "apps.users.services.record_audit_log",
+            side_effect=RuntimeError("audit write failed"),
+        ):
+            with self.assertRaisesMessage(RuntimeError, "audit write failed"):
+                set_user_active_status(
+                    acting_admin=self.admin_user,
+                    target_user=self.finance_user,
+                    is_active=False,
+                )
+
+        self.finance_user.refresh_from_db()
+        self.assertTrue(self.finance_user.is_active)
+        self.assertTrue(Token.objects.filter(pk=self.finance_token.pk).exists())
+        self.assertEqual(AuditLog.objects.count(), audit_count_before)
+
+    def test_service_functions_reject_stale_inactive_demoted_deleted_and_unsaved_admin_actors(
+        self,
+    ) -> None:
+        """Service authorization re-queries DB state and rejects stale, deleted, or unsaved ADMIN actors."""
+        inactive_target = User.objects.create_user(
+            username="stale_test_inactive_target",
+            email="stale_inactive_target@example.com",
+            password="InactiveTargetPassword#2026",
+            is_active=False,
+        )
+
+        # 1. Stale inactive ADMIN (DB deactivated without refreshing Python instance)
+        deactivated_admin = User.objects.create_user(
+            username="stale_deact_admin",
+            email="stale_deact_admin@example.com",
+            password="StaleDeactPassword#2026",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        stale_inactive_actor = User.objects.get(pk=deactivated_admin.pk)
+        self.assertTrue(stale_inactive_actor.is_authenticated)
+        self.assertTrue(stale_inactive_actor.is_active)
+        self.assertEqual(stale_inactive_actor.role, User.Role.ADMIN)
+        User.objects.filter(pk=stale_inactive_actor.pk).update(is_active=False)
+
+        # 2. Stale demoted ADMIN (DB role changed to FINANCE without refreshing Python instance)
+        demoted_admin = User.objects.create_user(
+            username="stale_demoted_admin",
+            email="stale_demoted_admin@example.com",
+            password="StaleDemotedPassword#2026",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        stale_demoted_actor = User.objects.get(pk=demoted_admin.pk)
+        User.objects.filter(pk=stale_demoted_actor.pk).update(role=User.Role.FINANCE)
+
+        # 3. Deleted actor (DB row deleted while Python object still claims active ADMIN)
+        ephemeral_admin = User.objects.create_user(
+            username="stale_deleted_admin",
+            email="stale_deleted_admin@example.com",
+            password="StaleDeletedPassword#2026",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        stale_deleted_actor = User.objects.get(pk=ephemeral_admin.pk)
+        User.objects.filter(pk=stale_deleted_actor.pk).delete()
+
+        # 4. Unsaved User with ADMIN attributes and invalid spoofed non-User object
+        unsaved_admin = User(
+            username="unsaved_admin",
+            email="unsaved_admin@example.com",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        spoofed_actor = type(
+            "_SpoofedActor",
+            (),
+            {
+                "pk": self.admin_user.pk,
+                "id": self.admin_user.id,
+                "is_authenticated": True,
+                "is_active": True,
+                "role": User.Role.ADMIN,
+                "is_superuser": True,
+            },
+        )()
+
+        user_count_before = User.objects.count()
+        audit_count_before = AuditLog.objects.count()
+        token_count_before = Token.objects.count()
+        orig_first = self.finance_user.first_name
+        orig_email = self.finance_user.email
+        orig_active = self.finance_user.is_active
+
+        stale_actors = (
+            ("stale_inactive", stale_inactive_actor),
+            ("stale_demoted", stale_demoted_actor),
+            ("stale_deleted", stale_deleted_actor),
+            ("unsaved_admin", unsaved_admin),
+            ("spoofed_non_user", spoofed_actor),
+        )
+        for label, actor in stale_actors:
+            with self.assertRaises(DRFPermissionDenied, msg=f"{label}: create_finance_user"):
+                create_finance_user(
+                    acting_admin=actor,
+                    validated_data={
+                        "username": f"blocked_{label}",
+                        "email": f"blocked_{label}@example.com",
+                        "password": "V9$kLm!qZr8#Tx2",
+                    },
+                )
+            with self.assertRaises(DRFPermissionDenied, msg=f"{label}: update_user_profile"):
+                update_user_profile(
+                    acting_admin=actor,
+                    target_user=self.finance_user,
+                    validated_data={"first_name": "StaleHijack"},
+                )
+            with self.assertRaises(DRFPermissionDenied, msg=f"{label}: deactivate"):
+                set_user_active_status(
+                    acting_admin=actor,
+                    target_user=self.finance_user,
+                    is_active=False,
+                )
+            with self.assertRaises(DRFPermissionDenied, msg=f"{label}: activate"):
+                set_user_active_status(
+                    acting_admin=actor,
+                    target_user=inactive_target,
+                    is_active=True,
+                )
+
+        # 5. Stale superuser flag stripped in DB cannot mutate a superuser target;
+        #    DB-fresh username is used for AuditLog attribution when acting on a FINANCE user.
+        stripped_super = User.objects.create_superuser(
+            username="stale_super_old",
+            email="stale_super@example.com",
+            password="StaleSuperPassword#2026",
+        )
+        user_count_with_stripped = User.objects.count()
+        stale_super_actor = User.objects.get(pk=stripped_super.pk)
+        User.objects.filter(pk=stale_super_actor.pk).update(
+            is_superuser=False,
+            username="stale_super_renamed",
+        )
+        with self.assertRaises(DRFPermissionDenied):
+            update_user_profile(
+                acting_admin=stale_super_actor,
+                target_user=self.admin_user,
+                validated_data={"first_name": "ShouldFail"},
+            )
+        with self.assertRaises(DRFPermissionDenied):
+            set_user_active_status(
+                acting_admin=stale_super_actor,
+                target_user=self.admin_user,
+                is_active=False,
+            )
+
+        self.finance_user.refresh_from_db()
+        inactive_target.refresh_from_db()
+        self.admin_user.refresh_from_db()
+        self.assertEqual(User.objects.count(), user_count_with_stripped)
+        self.assertEqual(AuditLog.objects.count(), audit_count_before)
+        self.assertEqual(Token.objects.count(), token_count_before)
+        self.assertTrue(Token.objects.filter(pk=self.finance_token.pk).exists())
+        self.assertTrue(Token.objects.filter(pk=self.admin_token.pk).exists())
+        self.assertEqual(self.finance_user.first_name, orig_first)
+        self.assertEqual(self.finance_user.email, orig_email)
+        self.assertEqual(self.finance_user.is_active, orig_active)
+        self.assertFalse(inactive_target.is_active)
+        self.assertTrue(self.admin_user.is_active)
+
+        # Active DB-verified ADMIN with stale Python username records fresh DB username in AuditLog
+        updated_fin = update_user_profile(
+            acting_admin=stale_super_actor,
+            target_user=self.finance_user,
+            validated_data={"first_name": "FreshAttribution"},
+        )
+        self.assertEqual(updated_fin.first_name, "FreshAttribution")
+        audit_entry = AuditLog.objects.filter(
+            action="USER_UPDATED",
+            entity_id=str(self.finance_user.id),
+        ).latest("id")
+        self.assertEqual(audit_entry.user_id, stale_super_actor.pk)
+        self.assertIn("stale_super_renamed", audit_entry.description)
+        self.assertNotIn("stale_super_old", audit_entry.description)
 
     def test_sensitive_secrets_not_exposed_in_logs_or_audit_records(self) -> None:
         """Passwords, tokens, and SECRET_KEY never appear in logs or AuditLog entries."""
@@ -1180,6 +2013,167 @@ class UserConcurrencyIntegrityTests(TransactionTestCase):
         self.assertEqual(
             AuditLog.objects.filter(action="USER_UPDATED", entity_id=str(target.id)).count(),
             2,
+        )
+
+    def test_concurrent_deactivation_allows_one_and_rejects_stale_second_attempt(self) -> None:
+        """Concurrent deactivation requests prove PostgreSQL FOR UPDATE lock wait and serialize cleanly."""
+        target = User.objects.create_user(
+            username="race_deactivate_user",
+            email="race_deactivate@example.com",
+            password="DeactivateRacePassword#2026",
+            is_active=True,
+        )
+        stale_copy = User.objects.get(pk=target.pk)
+        Token.objects.create(user=target)
+
+        worker1_holds_lock = threading.Event()
+        release_worker1 = threading.Event()
+        worker2_started = threading.Event()
+        worker2_finished = threading.Event()
+
+        worker1_ident_box: list[int | None] = [None]
+        backend_pids: dict[str, int] = {}
+        results: list[tuple[str, str, object]] = []
+        lock = threading.Lock()
+
+        def _coordinated_audit_log(*args, **kwargs):
+            if threading.get_ident() == worker1_ident_box[0]:
+                with connections["default"].cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend_pids["worker1"] = int(cursor.fetchone()[0])
+                worker1_holds_lock.set()
+                release_worker1.wait(timeout=10)
+            return record_audit_log(*args, **kwargs)
+
+        def _worker1() -> None:
+            try:
+                worker1_ident_box[0] = threading.get_ident()
+                updated = set_user_active_status(
+                    acting_admin=self.admin_user,
+                    target_user=target,
+                    is_active=False,
+                )
+                with lock:
+                    results.append(("worker1", "ok", updated.is_active))
+            except DRFValidationError as exc:  # pragma: no cover - captured for failure reporting
+                with lock:
+                    results.append(("worker1", "validation_error", exc.detail))
+            except Exception as exc:  # pragma: no cover - captured for failure reporting
+                with lock:
+                    results.append(("worker1", "unexpected", exc))
+            finally:
+                worker1_holds_lock.set()
+                connections.close_all()
+
+        def _worker2() -> None:
+            try:
+                with connections["default"].cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend_pids["worker2"] = int(cursor.fetchone()[0])
+                worker2_started.set()
+                updated = set_user_active_status(
+                    acting_admin=self.admin_user,
+                    target_user=stale_copy,
+                    is_active=False,
+                )
+                with lock:
+                    results.append(("worker2", "ok", updated.is_active))
+            except DRFValidationError as exc:
+                with lock:
+                    results.append(("worker2", "validation_error", exc.detail))
+            except Exception as exc:  # pragma: no cover - captured for failure reporting
+                with lock:
+                    results.append(("worker2", "unexpected", exc))
+            finally:
+                worker2_started.set()
+                worker2_finished.set()
+                connections.close_all()
+
+        t1 = threading.Thread(target=_worker1)
+        t2 = threading.Thread(target=_worker2)
+        observed_lock_wait = None
+
+        with patch("apps.users.services.record_audit_log", side_effect=_coordinated_audit_log):
+            t1.start()
+            try:
+                self.assertTrue(
+                    worker1_holds_lock.wait(timeout=10),
+                    "Worker 1 did not reach the row-locked critical section in time.",
+                )
+                self.assertIn("worker1", backend_pids)
+
+                t2.start()
+                self.assertTrue(
+                    worker2_started.wait(timeout=10),
+                    "Worker 2 did not start its deactivation attempt in time.",
+                )
+                self.assertIn("worker2", backend_pids)
+                self.assertNotEqual(backend_pids["worker1"], backend_pids["worker2"])
+
+                # Query PostgreSQL pg_stat_activity from a 3rd independent connection to
+                # prove Worker 2 is actively waiting on Worker 1's row/transaction lock.
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    with connections["default"].cursor() as cursor:
+                        cursor.execute(
+                            """
+                            SELECT pid, wait_event_type, wait_event, state, query
+                            FROM pg_stat_activity
+                            WHERE datname = current_database()
+                              AND pid = %s
+                              AND state = 'active'
+                              AND wait_event_type = 'Lock'
+                              AND %s = ANY(pg_blocking_pids(pid))
+                            """,
+                            [backend_pids["worker2"], backend_pids["worker1"]],
+                        )
+                        row = cursor.fetchone()
+                    if row is not None:
+                        observed_lock_wait = row
+                        break
+                    time.sleep(0.01)
+
+                self.assertIsNotNone(
+                    observed_lock_wait,
+                    "Expected PostgreSQL pg_stat_activity to show Worker 2 blocked by Worker 1's lock.",
+                )
+                self.assertEqual(observed_lock_wait[0], backend_pids["worker2"])
+                self.assertEqual(observed_lock_wait[1], "Lock")
+                self.assertIn(observed_lock_wait[2], ("transactionid", "tuple"))
+                self.assertEqual(observed_lock_wait[3], "active")
+                self.assertIn("FOR UPDATE", observed_lock_wait[4].upper())
+                self.assertFalse(worker2_finished.is_set())
+            finally:
+                release_worker1.set()
+                if t1.is_alive():
+                    t1.join(timeout=15)
+                if t2.is_alive():
+                    t2.join(timeout=15)
+                connections.close_all()
+
+        self.assertFalse(t1.is_alive(), "Worker 1 thread failed to terminate cleanly.")
+        self.assertFalse(t2.is_alive(), "Worker 2 thread failed to terminate cleanly.")
+
+        successes = [item for item in results if item[1] == "ok"]
+        val_errors = [item for item in results if item[1] == "validation_error"]
+        unexpected = [item for item in results if item[1] == "unexpected"]
+        self.assertEqual(unexpected, [], f"Unexpected error: {unexpected}")
+        self.assertEqual(len(successes), 1, results)
+        self.assertEqual(successes[0][0], "worker1")
+        self.assertFalse(successes[0][2])
+        self.assertEqual(len(val_errors), 1, results)
+        self.assertEqual(val_errors[0][0], "worker2")
+        self.assertIn("already inactive", str(val_errors[0][2]))
+
+        target.refresh_from_db()
+        self.assertFalse(target.is_active)
+        self.assertFalse(Token.objects.filter(user=target).exists())
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action="USER_DEACTIVATED",
+                entity_id=str(target.id),
+            ).count(),
+            1,
         )
 
 
