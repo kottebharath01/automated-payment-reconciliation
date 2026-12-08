@@ -28,6 +28,8 @@ from apps.payments.services import (
 )
 from apps.payments.settlement_services import StaleImportAbortedError
 from apps.users.audit_services import record_audit_log
+from apps.users.models import User
+from apps.users.permissions import IsAdminOrFinanceRole, require_active_user_actor
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +179,12 @@ def import_payment_transactions_csv(
     in bulk to avoid per-row precheck queries while keeping DB UniqueConstraints authoritative,
     and rolls back all rows on unexpected batch/audit errors.
     """
+    validated_user = require_active_user_actor(
+        user,
+        allowed_roles=(User.Role.ADMIN, User.Role.FINANCE),
+        message=IsAdminOrFinanceRole.message,
+    )
+
     if fetch_existing_fn is None:
         def _default_fetch_existing(*, field_name: str, candidates: set[str]) -> set[str]:
             return fetch_existing_transaction_values(
@@ -193,7 +201,7 @@ def import_payment_transactions_csv(
         raise ValidationError({"file": exc.message}) from exc
 
     batch = start_import_batch(
-        user=user,
+        user=validated_user,
         source_type=source_type,
         file_name=safe_file_name,
         file_hash=file_hash,
@@ -216,7 +224,7 @@ def import_payment_transactions_csv(
                         f"'{locked_batch.import_status}' and cannot be processed."
                     )
                 ) from exc
-            fail_import_batch(batch=locked_batch, reason=exc.message, user=user)
+            fail_import_batch(batch=locked_batch, reason=exc.message, user=validated_user)
         raise ValidationError({"file": exc.message, "batch_id": batch.id}) from exc
 
     candidate_order_ids: set[str] = set()
@@ -258,7 +266,7 @@ def import_payment_transactions_csv(
                         saved_order_id, saved_txn_id = _process_transaction_row(
                             raw_row=raw_row,
                             batch=batch,
-                            user=user,
+                            user=validated_user,
                             model_class=model_class,
                             txn_id_field=txn_id_field,
                             created_action=created_action,
@@ -300,10 +308,10 @@ def import_payment_transactions_csv(
                 total_records=total_records,
                 successful_records=successful_records,
                 failed_records=failed_records,
-                user=user,
+                user=validated_user,
             )
             record_audit_log(
-                user=user,
+                user=validated_user,
                 action=batch_imported_action,
                 entity_type="IMPORT_BATCH",
                 entity_id=batch.id,
@@ -337,7 +345,7 @@ def import_payment_transactions_csv(
         failed_batch = fail_import_batch(
             batch=batch,
             reason=f"All data rows failed validation; zero {resource_label}s were imported.",
-            user=user,
+            user=validated_user,
             total_records=total_records,
             failed_records=failed_records,
         )
@@ -363,7 +371,7 @@ def import_payment_transactions_csv(
                             f"Unexpected system or database error during "
                             f"{resource_label} import."
                         ),
-                        user=user,
+                        user=validated_user,
                         total_records=0,
                         failed_records=0,
                     )

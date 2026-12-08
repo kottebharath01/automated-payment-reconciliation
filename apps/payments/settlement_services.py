@@ -36,6 +36,8 @@ from apps.payments.validators import (
     validate_transaction_identifier,
 )
 from apps.users.audit_services import record_audit_log
+from apps.users.models import User
+from apps.users.permissions import IsAdminOrFinanceRole, require_active_user_actor
 
 logger = logging.getLogger(__name__)
 
@@ -281,13 +283,19 @@ def import_bank_settlements_csv(*, user, uploaded_file) -> dict:
     inner savepoints, prevents orphan headers, and rolls back the whole batch on
     unexpected database or AuditLog failures.
     """
+    validated_user = require_active_user_actor(
+        user,
+        allowed_roles=(User.Role.ADMIN, User.Role.FINANCE),
+        message=IsAdminOrFinanceRole.message,
+    )
+
     try:
         safe_file_name, file_hash, decoded_text = validate_csv_upload(uploaded_file)
     except CsvValidationError as exc:
         raise ValidationError({"file": exc.message}) from exc
 
     batch = start_import_batch(
-        user=user,
+        user=validated_user,
         source_type=ImportBatch.SourceType.BANK,
         file_name=safe_file_name,
         file_hash=file_hash,
@@ -310,7 +318,7 @@ def import_bank_settlements_csv(*, user, uploaded_file) -> dict:
                         "and cannot be processed."
                     )
                 ) from exc
-            fail_import_batch(batch=locked_batch, reason=exc.message, user=user)
+            fail_import_batch(batch=locked_batch, reason=exc.message, user=validated_user)
         raise ValidationError({"file": exc.message, "batch_id": batch.id}) from exc
 
     row_errors: list[dict] = []
@@ -333,7 +341,7 @@ def import_bank_settlements_csv(*, user, uploaded_file) -> dict:
                             row_number=row_number,
                             raw_row=raw_row,
                             batch=batch,
-                            user=user,
+                            user=validated_user,
                             settlement_cache=settlement_cache,
                             seen_settlement_gw_pairs=seen_settlement_gw_pairs,
                         )
@@ -354,10 +362,10 @@ def import_bank_settlements_csv(*, user, uploaded_file) -> dict:
                 total_records=total_records,
                 successful_records=successful_records,
                 failed_records=failed_records,
-                user=user,
+                user=validated_user,
             )
             record_audit_log(
-                user=user,
+                user=validated_user,
                 action="BANK_SETTLEMENT_IMPORTED",
                 entity_type="IMPORT_BATCH",
                 entity_id=batch.id,
@@ -391,7 +399,7 @@ def import_bank_settlements_csv(*, user, uploaded_file) -> dict:
         failed_batch = fail_import_batch(
             batch=batch,
             reason="All data rows failed validation; zero settlement items were imported.",
-            user=user,
+            user=validated_user,
             total_records=total_records,
             failed_records=failed_records,
         )
@@ -412,7 +420,7 @@ def import_bank_settlements_csv(*, user, uploaded_file) -> dict:
                     fail_import_batch(
                         batch=locked_batch,
                         reason="Unexpected system or database error during bank settlement import.",
-                        user=user,
+                        user=validated_user,
                         total_records=0,
                         failed_records=0,
                     )

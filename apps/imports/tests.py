@@ -54,12 +54,15 @@ from apps.imports.validators import (
     validate_payment_status,
     validate_settlement_date,
 )
+from apps.payments.business_import_services import import_business_transactions_csv
+from apps.payments.gateway_import_services import import_gateway_transactions_csv
 from apps.payments.models import (
     BankSettlement,
     BankSettlementItem,
     BusinessTransaction,
     GatewayTransaction,
 )
+from apps.payments.settlement_services import import_bank_settlements_csv
 from apps.users.models import AuditLog, User
 from apps.users.permissions import IsAdminOrFinanceRole
 
@@ -3043,3 +3046,335 @@ class GatewayTransactionCsvConcurrencyAndRecoveryTests(APITransactionTestCase):
         self.assertEqual(result.payment_match_status, ReconciliationResult.PaymentMatchStatus.MATCHED)
         self.assertEqual(result.business_transaction.import_batch_id, bus_res.data["batch_id"])
         self.assertEqual(result.gateway_transaction.import_batch_id, gw_res.data["batch_id"])
+
+
+class CsvImportServiceActorValidationTests(TestCase):
+    """Verify service-layer actor validation across all CSV import entrypoints."""
+
+    BUS_HEADER = "business_transaction_id,order_id,amount,currency,payment_status,transaction_date"
+    GW_HEADER = "gateway_transaction_id,order_id,amount,currency,payment_status,transaction_date"
+    BANK_HEADER = (
+        "settlement_reference,settlement_date,currency,gross_amount,fee_amount,"
+        "refund_amount,adjustment_amount,net_amount,gateway_transaction_id,item_amount"
+    )
+    IMPORT_AUDIT_ACTIONS = (
+        "IMPORT_STARTED",
+        "IMPORT_COMPLETED",
+        "IMPORT_FAILED",
+        "IMPORT_DUPLICATE_REJECTED",
+        "BUSINESS_TRANSACTION_CREATED",
+        "BUSINESS_TRANSACTION_IMPORTED",
+        "GATEWAY_TRANSACTION_CREATED",
+        "GATEWAY_TRANSACTION_IMPORTED",
+        "BANK_SETTLEMENT_CREATED",
+        "BANK_SETTLEMENT_IMPORTED",
+    )
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_user(
+            username="svc_csv_admin",
+            email="svc_csv_admin@example.com",
+            password="AdminStrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        self.finance = User.objects.create_user(
+            username="svc_csv_fin",
+            email="svc_csv_fin@example.com",
+            password="FinanceStrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.inactive_finance = User.objects.create_user(
+            username="svc_csv_inactive",
+            email="svc_csv_inactive@example.com",
+            password="FinanceStrongPassword#2026",
+            role=User.Role.FINANCE,
+            is_active=False,
+        )
+
+        # Stale in-memory actor deactivated in DB after fetch
+        stale_target = User.objects.create_user(
+            username="svc_csv_stale_inactive",
+            email="svc_csv_stale_inactive@example.com",
+            password="FinanceStrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.stale_inactive = User.objects.get(pk=stale_target.pk)
+        User.objects.filter(pk=stale_target.pk).update(is_active=False)
+
+        # Deleted persisted actor
+        deleted_target = User.objects.create_user(
+            username="svc_csv_deleted",
+            email="svc_csv_deleted@example.com",
+            password="FinanceStrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        self.stale_deleted = User.objects.get(pk=deleted_target.pk)
+        deleted_target.delete()
+
+        self.unsaved_user = User(
+            username="svc_csv_unsaved",
+            email="svc_csv_unsaved@example.com",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        self.unsaved_viewer = User(
+            username="svc_csv_unsaved_viewer",
+            email="svc_csv_unsaved_viewer@example.com",
+            role="VIEWER",
+            is_active=True,
+        )
+        self.spoofed_actor = SimpleNamespace(
+            pk=self.admin.pk,
+            id=self.admin.id,
+            is_authenticated=True,
+            is_active=True,
+            role=User.Role.ADMIN,
+            username="spoofed_admin",
+        )
+        self.viewer_actor = SimpleNamespace(
+            pk=self.finance.pk,
+            id=self.finance.id,
+            is_authenticated=True,
+            is_active=True,
+            role="VIEWER",
+            username="viewer_actor",
+        )
+
+        # Seed a GatewayTransaction referenced by Bank Settlement CSV tests
+        self.gw_seed = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-SVC-AUTH-SEED",
+            order_id="ORD-SVC-AUTH-SEED",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            created_by=self.admin,
+        )
+
+    def _invalid_actors(self) -> tuple:
+        return (
+            None,
+            AnonymousUser(),
+            self.viewer_actor,
+            self.unsaved_viewer,
+            self.inactive_finance,
+            self.stale_inactive,
+            self.stale_deleted,
+            self.unsaved_user,
+            self.spoofed_actor,
+        )
+
+    def _assert_zero_import_side_effects(
+        self,
+        *,
+        expected_batches: int = 0,
+        expected_bus: int = 0,
+        expected_gw: int = 1,
+        expected_settlements: int = 0,
+        expected_items: int = 0,
+        expected_audits: int = 0,
+    ) -> None:
+        self.assertEqual(ImportBatch.objects.count(), expected_batches)
+        self.assertEqual(BusinessTransaction.objects.count(), expected_bus)
+        self.assertEqual(GatewayTransaction.objects.count(), expected_gw)
+        self.assertEqual(BankSettlement.objects.count(), expected_settlements)
+        self.assertEqual(BankSettlementItem.objects.count(), expected_items)
+        self.assertEqual(
+            AuditLog.objects.filter(action__in=self.IMPORT_AUDIT_ACTIONS).count(),
+            expected_audits,
+        )
+
+    def test_start_import_batch_allows_admin_and_finance_with_fresh_db_attribution(self) -> None:
+        """Valid ADMIN and FINANCE actors can start batches using fresh DB user state."""
+        stale_admin = User.objects.get(pk=self.admin.pk)
+        User.objects.filter(pk=self.admin.pk).update(username="svc_csv_admin_renamed")
+
+        admin_batch = start_import_batch(
+            user=stale_admin,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="admin_start.csv",
+            file_hash="a" * 64,
+        )
+        fin_batch = start_import_batch(
+            user=self.finance,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="fin_start.csv",
+            file_hash="b" * 64,
+        )
+        self.assertEqual(admin_batch.uploaded_by_id, self.admin.id)
+        self.assertEqual(fin_batch.uploaded_by_id, self.finance.id)
+        admin_audit = AuditLog.objects.get(
+            action="IMPORT_STARTED",
+            entity_id=str(admin_batch.id),
+        )
+        self.assertIn("svc_csv_admin_renamed", admin_audit.description)
+
+    def test_start_import_batch_rejects_invalid_actors_without_batches_or_audit_logs(self) -> None:
+        """Invalid actors are rejected before duplicate checks, batch inserts, or audit writes."""
+        existing = start_import_batch(
+            user=self.admin,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="existing_dup.csv",
+            file_hash="c" * 64,
+        )
+        complete_import_batch(
+            batch=existing,
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+            user=self.admin,
+        )
+        initial_audit_count = AuditLog.objects.filter(
+            action__in=self.IMPORT_AUDIT_ACTIONS
+        ).count()
+
+        for bad_actor in self._invalid_actors():
+            for target_hash in ("d" * 64, "c" * 64):
+                with self.assertRaises(PermissionDenied) as exc_ctx:
+                    start_import_batch(
+                        user=bad_actor,
+                        source_type=ImportBatch.SourceType.BUSINESS,
+                        file_name="blocked.csv",
+                        file_hash=target_hash,
+                    )
+                self.assertEqual(str(exc_ctx.exception), IsAdminOrFinanceRole.message)
+
+        self._assert_zero_import_side_effects(
+            expected_batches=1,
+            expected_audits=initial_audit_count,
+        )
+
+    def test_import_business_transactions_csv_actor_validation(self) -> None:
+        """Business CSV service allows ADMIN/FINANCE and rejects all invalid actors cleanly."""
+        for bad_actor in self._invalid_actors():
+            uploaded = SimpleUploadedFile(
+                "bus_bad_actor.csv",
+                f"{self.BUS_HEADER}\nBUS-BAD-1,ORD-BAD-1,100.00,INR,SUCCESS,2026-12-01T10:00:00Z".encode("utf-8"),
+                content_type="text/csv",
+            )
+            with self.assertRaises(PermissionDenied) as exc_ctx:
+                import_business_transactions_csv(user=bad_actor, uploaded_file=uploaded)
+            self.assertEqual(str(exc_ctx.exception), IsAdminOrFinanceRole.message)
+
+        self._assert_zero_import_side_effects()
+
+        admin_file = SimpleUploadedFile(
+            "bus_admin_ok.csv",
+            f"{self.BUS_HEADER}\nBUS-ADM-OK,ORD-BUS-ADM,100.00,INR,SUCCESS,2026-12-01T10:00:00Z".encode("utf-8"),
+            content_type="text/csv",
+        )
+        fin_file = SimpleUploadedFile(
+            "bus_fin_ok.csv",
+            f"{self.BUS_HEADER}\nBUS-FIN-OK,ORD-BUS-FIN,120.00,USD,SUCCESS,2026-12-01T10:05:00Z".encode("utf-8"),
+            content_type="text/csv",
+        )
+        admin_summary = import_business_transactions_csv(user=self.admin, uploaded_file=admin_file)
+        fin_summary = import_business_transactions_csv(user=self.finance, uploaded_file=fin_file)
+        self.assertEqual(admin_summary["transactions_created"], 1)
+        self.assertEqual(fin_summary["transactions_created"], 1)
+        self.assertEqual(BusinessTransaction.objects.count(), 2)
+
+    def test_import_gateway_transactions_csv_actor_validation(self) -> None:
+        """Gateway CSV service allows ADMIN/FINANCE and rejects all invalid actors cleanly."""
+        for bad_actor in self._invalid_actors():
+            uploaded = SimpleUploadedFile(
+                "gw_bad_actor.csv",
+                f"{self.GW_HEADER}\nGW-BAD-1,ORD-GW-BAD-1,100.00,INR,SUCCESS,2026-12-01T10:00:00Z".encode("utf-8"),
+                content_type="text/csv",
+            )
+            with self.assertRaises(PermissionDenied) as exc_ctx:
+                import_gateway_transactions_csv(user=bad_actor, uploaded_file=uploaded)
+            self.assertEqual(str(exc_ctx.exception), IsAdminOrFinanceRole.message)
+
+        self._assert_zero_import_side_effects()
+
+        admin_file = SimpleUploadedFile(
+            "gw_admin_ok.csv",
+            f"{self.GW_HEADER}\nGW-ADM-OK,ORD-GW-ADM,100.00,INR,SUCCESS,2026-12-01T10:00:00Z".encode("utf-8"),
+            content_type="text/csv",
+        )
+        fin_file = SimpleUploadedFile(
+            "gw_fin_ok.csv",
+            f"{self.GW_HEADER}\nGW-FIN-OK,ORD-GW-FIN,120.00,USD,SUCCESS,2026-12-01T10:05:00Z".encode("utf-8"),
+            content_type="text/csv",
+        )
+        admin_summary = import_gateway_transactions_csv(user=self.admin, uploaded_file=admin_file)
+        fin_summary = import_gateway_transactions_csv(user=self.finance, uploaded_file=fin_file)
+        self.assertEqual(admin_summary["transactions_created"], 1)
+        self.assertEqual(fin_summary["transactions_created"], 1)
+        self.assertEqual(GatewayTransaction.objects.count(), 3)
+
+    def test_import_bank_settlements_csv_actor_validation(self) -> None:
+        """Bank Settlement CSV service allows ADMIN/FINANCE and rejects all invalid actors cleanly."""
+        for bad_actor in self._invalid_actors():
+            uploaded = SimpleUploadedFile(
+                "bank_bad_actor.csv",
+                f"{self.BANK_HEADER}\nSTL-BAD-1,2026-12-01,INR,100.00,0.00,0.00,0.00,100.00,GW-SVC-AUTH-SEED,100.00".encode("utf-8"),
+                content_type="text/csv",
+            )
+            with self.assertRaises(PermissionDenied) as exc_ctx:
+                import_bank_settlements_csv(user=bad_actor, uploaded_file=uploaded)
+            self.assertEqual(str(exc_ctx.exception), IsAdminOrFinanceRole.message)
+
+        self._assert_zero_import_side_effects()
+
+        admin_file = SimpleUploadedFile(
+            "bank_admin_ok.csv",
+            f"{self.BANK_HEADER}\nSTL-ADM-OK,2026-12-01,INR,100.00,0.00,0.00,0.00,100.00,GW-SVC-AUTH-SEED,100.00".encode("utf-8"),
+            content_type="text/csv",
+        )
+        fin_file = SimpleUploadedFile(
+            "bank_fin_ok.csv",
+            f"{self.BANK_HEADER}\nSTL-FIN-OK,2026-12-02,INR,100.00,0.00,0.00,0.00,100.00,GW-SVC-AUTH-SEED,100.00".encode("utf-8"),
+            content_type="text/csv",
+        )
+        admin_summary = import_bank_settlements_csv(user=self.admin, uploaded_file=admin_file)
+        fin_summary = import_bank_settlements_csv(user=self.finance, uploaded_file=fin_file)
+        self.assertEqual(admin_summary["settlements_created"], 1)
+        self.assertEqual(fin_summary["settlements_created"], 1)
+        self.assertEqual(BankSettlement.objects.count(), 2)
+        self.assertEqual(BankSettlementItem.objects.count(), 2)
+
+    def test_unauthorized_persisted_role_is_rejected_across_all_csv_entrypoints(self) -> None:
+        """Persisted User records with non-ADMIN/FINANCE roles (e.g., VIEWER) are rejected."""
+        viewer_db_record = User(
+            pk=self.finance.pk,
+            username="db_viewer_role",
+            email="db_viewer_role@example.com",
+            role="VIEWER",
+            is_active=True,
+        )
+        bus_file = SimpleUploadedFile(
+            "bus_viewer.csv",
+            f"{self.BUS_HEADER}\nBUS-VW-1,ORD-VW-1,100.00,INR,SUCCESS,2026-12-01T10:00:00Z".encode("utf-8"),
+            content_type="text/csv",
+        )
+        gw_file = SimpleUploadedFile(
+            "gw_viewer.csv",
+            f"{self.GW_HEADER}\nGW-VW-1,ORD-VW-2,100.00,INR,SUCCESS,2026-12-01T10:00:00Z".encode("utf-8"),
+            content_type="text/csv",
+        )
+        bank_file = SimpleUploadedFile(
+            "bank_viewer.csv",
+            f"{self.BANK_HEADER}\nSTL-VW-1,2026-12-01,INR,100.00,0.00,0.00,0.00,100.00,GW-SVC-AUTH-SEED,100.00".encode("utf-8"),
+            content_type="text/csv",
+        )
+
+        with patch("apps.users.permissions.User.objects.filter") as mock_filter:
+            mock_filter.return_value.first.return_value = viewer_db_record
+
+            with self.assertRaises(PermissionDenied):
+                start_import_batch(
+                    user=self.finance,
+                    source_type=ImportBatch.SourceType.BUSINESS,
+                    file_name="viewer_start.csv",
+                    file_hash="e" * 64,
+                )
+            with self.assertRaises(PermissionDenied):
+                import_business_transactions_csv(user=self.finance, uploaded_file=bus_file)
+            with self.assertRaises(PermissionDenied):
+                import_gateway_transactions_csv(user=self.finance, uploaded_file=gw_file)
+            with self.assertRaises(PermissionDenied):
+                import_bank_settlements_csv(user=self.finance, uploaded_file=bank_file)
+
+        self._assert_zero_import_side_effects()

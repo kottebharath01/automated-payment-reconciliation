@@ -9,6 +9,8 @@ from rest_framework.exceptions import APIException, ValidationError
 
 from apps.imports.models import ImportBatch
 from apps.users.audit_services import record_audit_log
+from apps.users.models import User
+from apps.users.permissions import IsAdminOrFinanceRole, require_active_user_actor
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,12 @@ def start_import_batch(
     request triggers PostgreSQL's conditional UniqueConstraint, the rolled-back atomic
     block does not poison the connection for subsequent duplicate audit logging.
     """
+    validated_user = require_active_user_actor(
+        user,
+        allowed_roles=(User.Role.ADMIN, User.Role.FINANCE),
+        message=IsAdminOrFinanceRole.message,
+    )
+
     duplicate_exists = ImportBatch.objects.filter(
         source_type=source_type,
         file_hash=file_hash,
@@ -87,7 +95,7 @@ def start_import_batch(
     ).exists()
     if duplicate_exists:
         _log_duplicate_rejection(
-            user=user,
+            user=validated_user,
             source_type=source_type,
             file_name=file_name,
             file_hash=file_hash,
@@ -97,20 +105,20 @@ def start_import_batch(
     try:
         with transaction.atomic():
             batch = ImportBatch.objects.create(
-                uploaded_by=user,
+                uploaded_by=validated_user,
                 source_type=source_type,
                 file_name=file_name,
                 file_hash=file_hash,
                 import_status=ImportBatch.ImportStatus.PROCESSING,
             )
             record_audit_log(
-                user=user,
+                user=validated_user,
                 action="IMPORT_STARTED",
                 entity_type="IMPORT_BATCH",
                 entity_id=batch.id,
                 description=(
                     f"Started {source_type} CSV import batch #{batch.id} ('{file_name}') "
-                    f"by '{user.username}'."
+                    f"by '{validated_user.username}'."
                 ),
                 metadata={
                     "source_type": source_type,
@@ -122,7 +130,7 @@ def start_import_batch(
         if not _is_duplicate_batch_unique_violation(exc):
             raise
         _log_duplicate_rejection(
-            user=user,
+            user=validated_user,
             source_type=source_type,
             file_name=file_name,
             file_hash=file_hash,
@@ -134,7 +142,7 @@ def start_import_batch(
         batch.id,
         source_type,
         file_name,
-        user.username,
+        validated_user.username,
     )
     return batch
 
