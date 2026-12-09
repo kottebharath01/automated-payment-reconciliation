@@ -549,6 +549,33 @@ class BankSettlement(ImmutableSourceModelMixin, models.Model):
         if errors:
             raise DjangoValidationError(errors)
 
+    def full_clean_for_import(self) -> None:
+        """
+        Enforce all field, required-FK, and domain rules without redundant DB lookups.
+
+        Excludes FK existence queries (`import_batch`, `created_by`), DB uniqueness
+        checks, and Django's SQL `CheckConstraint.validate()` queries; all DB CHECK,
+        UNIQUE, and FK constraints remain enforced by PostgreSQL on `save()`.
+        """
+        errors: dict[str, list[str]] = {}
+        try:
+            self.clean_fields(exclude={"import_batch", "created_by"})
+        except DjangoValidationError as exc:
+            errors.update(exc.message_dict)
+
+        if self.import_batch_id is None:
+            errors["import_batch"] = ["This field cannot be null."]
+        if self.created_by_id is None:
+            errors["created_by"] = ["This field cannot be null."]
+
+        try:
+            self.clean()
+        except DjangoValidationError as exc:
+            errors.update(exc.message_dict)
+
+        if errors:
+            raise DjangoValidationError(errors)
+
     def __str__(self) -> str:
         return (
             f"BankSettlement {self.settlement_reference} "
@@ -616,6 +643,33 @@ class BankSettlementItem(ImmutableSourceModelMixin, models.Model):
 
         if self.row_number is None or self.row_number < 2:
             errors["row_number"] = ["row_number must be an integer >= 2."]
+
+        if errors:
+            raise DjangoValidationError(errors)
+
+    def full_clean_for_import(self) -> None:
+        """
+        Enforce all field, required-FK, and domain rules without redundant DB lookups.
+
+        Excludes FK existence queries (`settlement`, `gateway_transaction`), DB
+        uniqueness checks, and Django's SQL `CheckConstraint.validate()` queries;
+        PostgreSQL CHECK, UNIQUE, and FK constraints remain enforced on `save()`.
+        """
+        errors: dict[str, list[str]] = {}
+        try:
+            self.clean_fields(exclude={"settlement", "gateway_transaction"})
+        except DjangoValidationError as exc:
+            errors.update(exc.message_dict)
+
+        if self.settlement_id is None:
+            errors["settlement"] = ["This field cannot be null."]
+        if self.gateway_transaction_id is None:
+            errors["gateway_transaction"] = ["This field cannot be null."]
+
+        try:
+            self.clean()
+        except DjangoValidationError as exc:
+            errors.update(exc.message_dict)
 
         if errors:
             raise DjangoValidationError(errors)

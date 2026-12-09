@@ -35,6 +35,16 @@ GATEWAY_UNIQUE_CONSTRAINTS = frozenset(
         "gateway_transactions_gateway_transaction_id_key",
     }
 )
+BANK_SETTLEMENT_REF_UNIQUE_CONSTRAINTS = frozenset(
+    {
+        "bank_settlements_settlement_reference_key",
+    }
+)
+BANK_SETTLEMENT_ITEM_UNIQUE_CONSTRAINTS = frozenset(
+    {
+        "payments_bank_item_unique_settle_gw",
+    }
+)
 
 
 def is_expected_unique_violation(

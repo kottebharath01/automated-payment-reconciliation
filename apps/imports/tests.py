@@ -55,6 +55,7 @@ from apps.imports.validators import (
     validate_payment_status,
     validate_settlement_date,
 )
+from apps.payments import settlement_services
 from apps.payments.business_import_services import import_business_transactions_csv
 from apps.payments.gateway_import_services import import_gateway_transactions_csv
 from apps.payments.models import (
@@ -63,7 +64,11 @@ from apps.payments.models import (
     BusinessTransaction,
     GatewayTransaction,
 )
-from apps.payments.settlement_services import import_bank_settlements_csv
+from apps.payments.settlement_services import (
+    BankRowValidationError,
+    _process_settlement_row,
+    import_bank_settlements_csv,
+)
 from apps.users.models import AuditLog, User
 from apps.users.permissions import IsAdminOrFinanceRole
 
@@ -1155,6 +1160,328 @@ class BankSettlementCsvImportTests(APITestCase):
         self.assertEqual(BankSettlement.objects.count(), 1)
         self.assertEqual(BankSettlementItem.objects.count(), 1)
 
+    def test_all_eight_check_constraints_rejected_as_row_errors_preserving_valid_rows(self) -> None:
+        """All 8 CHECK constraint violations fail at row level in Python without aborting the batch."""
+        csv_rows = "\n".join(
+            [
+                self.CSV_HEADER,
+                # Valid row before
+                "STL-CHK-OK-1,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+                # 1. payments_bank_settle_valid_currency (wrong case + unsupported currency)
+                "STL-CHK-C1,2026-11-28,inr,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+                "STL-CHK-C2,2026-11-28,EUR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+                # 2. payments_bank_settle_non_empty_ref
+                ",2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+                "   ,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+                # 3. payments_bank_settle_pos_gross
+                "STL-CHK-G0,2026-11-28,INR,0.00,0.00,0.00,0.00,0.00,GW-BNK-1,100.00",
+                "STL-CHK-GN,2026-11-28,INR,-10.00,0.00,0.00,0.00,-10.00,GW-BNK-1,100.00",
+                # 4. payments_bank_settle_nonneg_fee
+                "STL-CHK-FN,2026-11-28,INR,100.00,-1.00,0.00,0.00,101.00,GW-BNK-1,100.00",
+                # 5. payments_bank_settle_nonneg_refund
+                "STL-CHK-RN,2026-11-28,INR,100.00,0.00,-1.00,0.00,101.00,GW-BNK-1,100.00",
+                # 6. payments_bank_settle_valid_net_formula
+                "STL-CHK-NF,2026-11-28,INR,100.00,5.00,0.00,0.00,90.00,GW-BNK-1,100.00",
+                # 7. payments_bank_item_pos_amount
+                "STL-CHK-I0,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,0.00",
+                "STL-CHK-IN,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,-5.00",
+                # Valid row after
+                "STL-CHK-OK-2,2026-11-29,USD,200.00,0.00,0.00,0.00,200.00,GW-BNK-2,200.00",
+            ]
+        )
+        res = self._upload_csv(csv_rows, filename="check_coverage.csv", token=self.fin_token)
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        self.assertEqual(res.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(res.data["successful_records"], 2)
+        self.assertEqual(res.data["failed_records"], 11)
+        self.assertEqual(res.data["settlements_created"], 2)
+        self.assertTrue(BankSettlement.objects.filter(settlement_reference="STL-CHK-OK-1").exists())
+        self.assertTrue(BankSettlement.objects.filter(settlement_reference="STL-CHK-OK-2").exists())
+
+        # 8. payments_bank_item_valid_row_num (row_number < 2 fails via full_clean_for_import -> BankRowValidationError)
+        dummy_batch = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="row_num_unit.csv",
+            file_hash=hashlib.sha256(b"row-num-unit").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        with self.assertRaises(BankRowValidationError) as row_exc:
+            _process_settlement_row(
+                row_number=1,
+                raw_row={
+                    "settlement_reference": "STL-ROWNUM-1",
+                    "settlement_date": "2026-11-28",
+                    "currency": "INR",
+                    "gross_amount": "100.00",
+                    "fee_amount": "0.00",
+                    "refund_amount": "0.00",
+                    "adjustment_amount": "0.00",
+                    "net_amount": "100.00",
+                    "gateway_transaction_id": "GW-BNK-1",
+                    "item_amount": "100.00",
+                },
+                batch=dummy_batch,
+                user=self.finance,
+                gateway_txns_by_id={"GW-BNK-1": self.gw1},
+                settlement_cache={},
+                seen_settlement_gw_pairs=set(),
+                conflicted_settlement_refs=set(),
+            )
+        self.assertIn("row_number", row_exc.exception.message)
+
+    def test_cache_consistency_after_item_insert_failure_and_sibling_recovery(self) -> None:
+        """Failed item.save() rolls back header+audit without poisoning cache or marking ref conflicted."""
+        gw3 = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-BNK-3",
+            order_id="ORD-BNK-3",
+            amount=Decimal("50.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+            created_by=self.finance,
+        )
+
+        class _ItemUniqueConflict(psycopg.errors.UniqueViolation):
+            sqlstate = "23505"
+            diag = SimpleNamespace(constraint_name="payments_bank_item_unique_settle_gw")
+
+        item_unique_err = IntegrityError("simulated item unique constraint conflict")
+        item_unique_err.__cause__ = _ItemUniqueConflict("duplicate (settlement_id, gateway_transaction_id)")
+
+        # Case 1: Row 1 creates settlement -> item.save() fails -> cache must NOT retain rolled-back header; Row 2 succeeds.
+        csv_case1 = "\n".join(
+            [
+                self.CSV_HEADER,
+                "STL-ITEM-RB-1,2026-11-28,INR,300.00,0.00,0.00,0.00,300.00,GW-BNK-1,100.00",
+                "STL-ITEM-RB-1,2026-11-28,INR,300.00,0.00,0.00,0.00,300.00,GW-BNK-2,200.00",
+            ]
+        )
+        observed_caches_1: list[set[str]] = []
+        orig_process = settlement_services._process_settlement_row
+        orig_item_save = BankSettlementItem.save
+        calls_1 = {"save_count": 0}
+
+        def _spy_process_1(*, settlement_cache, **kwargs):
+            try:
+                return orig_process(settlement_cache=settlement_cache, **kwargs)
+            finally:
+                observed_caches_1.append(set(settlement_cache.keys()))
+
+        def _fail_first_item_save(item_self, *args, **kwargs):
+            calls_1["save_count"] += 1
+            if calls_1["save_count"] == 1:
+                raise item_unique_err
+            return orig_item_save(item_self, *args, **kwargs)
+
+        with (
+            patch("apps.payments.settlement_services._process_settlement_row", side_effect=_spy_process_1),
+            patch.object(BankSettlementItem, "save", _fail_first_item_save),
+        ):
+            res1 = self._upload_csv(csv_case1, filename="cache_rb_case1.csv", token=self.fin_token)
+
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED, res1.data)
+        self.assertEqual(res1.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(res1.data["total_records"], 2)
+        self.assertEqual(res1.data["successful_records"], 1)
+        self.assertEqual(res1.data["failed_records"], 1)
+        self.assertEqual(res1.data["settlements_created"], 1)
+        self.assertNotIn("STL-ITEM-RB-1", observed_caches_1[0])
+        self.assertIn("STL-ITEM-RB-1", observed_caches_1[1])
+
+        stl1 = BankSettlement.objects.get(settlement_reference="STL-ITEM-RB-1")
+        self.assertEqual(stl1.items.count(), 1)
+        self.assertEqual(stl1.items.first().gateway_transaction_id, self.gw2.id)
+        self.assertEqual(
+            AuditLog.objects.filter(action="BANK_SETTLEMENT_CREATED", entity_id=str(stl1.id)).count(),
+            1,
+        )
+        self.assertEqual(AuditLog.objects.filter(action="BANK_SETTLEMENT_CREATED").count(), 1)
+
+        # Case 2: Row 1 succeeds -> Row 2 fails on item.save() -> Row 3 reuses original valid cached settlement.
+        csv_case2 = "\n".join(
+            [
+                self.CSV_HEADER,
+                "STL-ITEM-RB-2,2026-11-28,INR,350.00,0.00,0.00,0.00,350.00,GW-BNK-1,100.00",
+                "STL-ITEM-RB-2,2026-11-28,INR,350.00,0.00,0.00,0.00,350.00,GW-BNK-2,200.00",
+                "STL-ITEM-RB-2,2026-11-28,INR,350.00,0.00,0.00,0.00,350.00,GW-BNK-3,50.00",
+            ]
+        )
+        observed_caches_2: list[set[str]] = []
+        calls_2 = {"save_count": 0}
+
+        def _spy_process_2(*, settlement_cache, **kwargs):
+            try:
+                return orig_process(settlement_cache=settlement_cache, **kwargs)
+            finally:
+                observed_caches_2.append(set(settlement_cache.keys()))
+
+        def _fail_second_item_save(item_self, *args, **kwargs):
+            calls_2["save_count"] += 1
+            if calls_2["save_count"] == 2:
+                raise item_unique_err
+            return orig_item_save(item_self, *args, **kwargs)
+
+        with (
+            patch("apps.payments.settlement_services._process_settlement_row", side_effect=_spy_process_2),
+            patch.object(BankSettlementItem, "save", _fail_second_item_save),
+        ):
+            res2 = self._upload_csv(csv_case2, filename="cache_rb_case2.csv", token=self.fin_token)
+
+        self.assertEqual(res2.status_code, status.HTTP_201_CREATED, res2.data)
+        self.assertEqual(res2.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(res2.data["total_records"], 3)
+        self.assertEqual(res2.data["successful_records"], 2)
+        self.assertEqual(res2.data["failed_records"], 1)
+        self.assertEqual(res2.data["settlements_created"], 1)
+        self.assertIn("STL-ITEM-RB-2", observed_caches_2[0])
+        self.assertIn("STL-ITEM-RB-2", observed_caches_2[1])
+        self.assertIn("STL-ITEM-RB-2", observed_caches_2[2])
+
+        stl2 = BankSettlement.objects.get(settlement_reference="STL-ITEM-RB-2")
+        self.assertEqual(stl2.items.count(), 2)
+        self.assertEqual(
+            set(stl2.items.values_list("gateway_transaction_id", flat=True)),
+            {self.gw1.id, gw3.id},
+        )
+        self.assertEqual(
+            AuditLog.objects.filter(action="BANK_SETTLEMENT_CREATED", entity_id=str(stl2.id)).count(),
+            1,
+        )
+
+    def test_query_counts_and_chunked_preloading_for_bank_settlement_csv(self) -> None:
+        """Bounded bulk preloading keeps SELECT counts constant for <=5,000 candidates and chunks cleanly."""
+        perf_gws = [
+            GatewayTransaction.objects.create(
+                gateway_transaction_id=f"GW-PERF-{i}",
+                order_id=f"ORD-PERF-{i}",
+                amount=Decimal("10.00"),
+                currency="INR",
+                payment_status="SUCCESS",
+                transaction_date=self.aware_dt,
+                created_by=self.finance,
+            )
+            for i in range(25)
+        ]
+
+        # Seed prior-batch settlement for repeated prior-batch ref measurement
+        prior_res = self._upload_csv(
+            "\n".join(
+                [
+                    self.CSV_HEADER,
+                    "STL-PRIOR-FIXED,2026-11-27,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+                ]
+            ),
+            filename="prior_fixed.csv",
+            token=self.fin_token,
+        )
+        self.assertEqual(prior_res.status_code, status.HTTP_201_CREATED)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+
+        def _measure_upload(csv_text: str, fname: str) -> tuple[int, int, dict[str, int]]:
+            with CaptureQueriesContext(connection) as ctx:
+                res = self._upload_csv(csv_text, filename=fname)
+            self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+            selects = [q["sql"] for q in ctx if q["sql"].lstrip().startswith("SELECT")]
+            select_tables: dict[str, int] = {}
+            for sql in selects:
+                if 'FROM "' in sql:
+                    tbl = sql.split('FROM "', 1)[1].split('"', 1)[0]
+                elif 'COALESCE(' in sql or '1 AS "_check"' in sql:
+                    tbl = "<check_constraint>"
+                else:
+                    tbl = "<other>"
+                select_tables[tbl] = select_tables.get(tbl, 0) + 1
+            return len(selects), len(ctx), select_tables
+
+        csv_3 = "\n".join(
+            [
+                self.CSV_HEADER,
+                *[
+                    f"STL-P3,2026-11-28,INR,30.00,0.00,0.00,0.00,30.00,{perf_gws[i].gateway_transaction_id},10.00"
+                    for i in range(3)
+                ],
+            ]
+        )
+        csv_25_single = "\n".join(
+            [
+                self.CSV_HEADER,
+                *[
+                    f"STL-P25-ONE,2026-11-28,INR,250.00,0.00,0.00,0.00,250.00,{perf_gws[i].gateway_transaction_id},10.00"
+                    for i in range(25)
+                ],
+            ]
+        )
+        csv_25_multi = "\n".join(
+            [
+                self.CSV_HEADER,
+                *[
+                    f"STL-P25-M-{i},2026-11-28,INR,10.00,0.00,0.00,0.00,10.00,{perf_gws[i].gateway_transaction_id},10.00"
+                    for i in range(25)
+                ],
+            ]
+        )
+        csv_prior_repeated = "\n".join(
+            [
+                self.CSV_HEADER,
+                "STL-PRIOR-OK,2026-11-28,INR,10.00,0.00,0.00,0.00,10.00,GW-PERF-0,10.00",
+                *[
+                    "STL-PRIOR-FIXED,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-PERF-1,10.00"
+                    for _ in range(20)
+                ],
+            ]
+        )
+
+        s3, t3, tbl3 = _measure_upload(csv_3, "perf_3.csv")
+        s25_one, t25_one, tbl25_one = _measure_upload(csv_25_single, "perf_25_one.csv")
+        s25_mul, t25_mul, tbl25_mul = _measure_upload(csv_25_multi, "perf_25_multi.csv")
+        s_rep, t_rep, tbl_rep = _measure_upload(csv_prior_repeated, "perf_prior_rep.csv")
+
+        for selects, total, tbls in (
+            (s3, t3, tbl3),
+            (s25_one, t25_one, tbl25_one),
+            (s25_mul, t25_mul, tbl25_mul),
+            (s_rep, t_rep, tbl_rep),
+        ):
+            self.assertEqual(tbls.get("gateway_transactions"), 1)
+            self.assertEqual(tbls.get("bank_settlements"), 1)
+            self.assertEqual(tbls.get("bank_settlement_items", 0), 0)
+            self.assertEqual(tbls.get("<check_constraint>", 0), 0)
+            self.assertGreater(total, selects)
+
+        # Identical constant SELECT count across 3-row, 25-row single, 25-row multi, and 20x repeated prior ref
+        self.assertEqual(s3, s25_one)
+        self.assertEqual(s3, s25_mul)
+        self.assertEqual(s3, s_rep)
+
+        # Chunk boundary verification (_LOOKUP_CHUNK_SIZE = 2 over 5 distinct IDs/refs -> ceil(5/2) = 3 IN queries)
+        csv_chunk = "\n".join(
+            [
+                self.CSV_HEADER,
+                *[
+                    f"STL-CHK-B-{i},2026-11-28,INR,10.00,0.00,0.00,0.00,10.00,{perf_gws[i].gateway_transaction_id},10.00"
+                    for i in range(5)
+                ],
+            ]
+        )
+        with patch("apps.payments.settlement_services._LOOKUP_CHUNK_SIZE", 2):
+            with CaptureQueriesContext(connection) as chunk_ctx:
+                chunk_res = self._upload_csv(csv_chunk, filename="perf_chunk2.csv")
+        self.assertEqual(chunk_res.status_code, status.HTTP_201_CREATED)
+        gw_selects = [
+            q["sql"]
+            for q in chunk_ctx
+            if q["sql"].lstrip().startswith("SELECT") and 'FROM "gateway_transactions"' in q["sql"]
+        ]
+        stl_selects = [
+            q["sql"]
+            for q in chunk_ctx
+            if q["sql"].lstrip().startswith("SELECT") and 'FROM "bank_settlements"' in q["sql"]
+        ]
+        self.assertEqual(len(gw_selects), 3)
+        self.assertEqual(len(stl_selects), 3)
+
 
 class BankSettlementConcurrencyAndRecoveryTests(TransactionTestCase):
     """Real PostgreSQL concurrency tests using separate connections for select_for_update() & 55P03."""
@@ -1693,6 +2020,204 @@ class BankSettlementConcurrencyAndRecoveryTests(TransactionTestCase):
         )
         self.assertEqual(mark_res.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("1 MB", str(mark_res.data))
+
+    def test_concurrent_settlement_reference_conflict_and_sibling_rejection(self) -> None:
+        """
+        Real concurrent PostgreSQL conflict on bank_settlements_settlement_reference_key rolls
+        back only the conflicting row savepoint, rejects remaining siblings for that conflicted
+        reference, and preserves both the winner's record and valid sibling rows.
+        """
+        for idx in range(1, 5):
+            GatewayTransaction.objects.create(
+                gateway_transaction_id=f"GW-STL-RACE-{idx}",
+                order_id=f"ORD-STL-RACE-{idx}",
+                amount=Decimal("100.00"),
+                currency="INR",
+                payment_status="SUCCESS",
+                transaction_date=datetime(2026, 11, 28, 9, idx, tzinfo=timezone.utc),
+                created_by=self.finance,
+            )
+
+        header = (
+            "settlement_reference,settlement_date,currency,gross_amount,fee_amount,"
+            "refund_amount,adjustment_amount,net_amount,gateway_transaction_id,item_amount\n"
+        )
+        winner_csv = header + "STL-LIVE-RACE,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-STL-RACE-1,100.00\n"
+        loser_csv = header + "".join(
+            [
+                "STL-BEFORE-OK,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-STL-RACE-1,100.00\n",
+                "STL-LIVE-RACE,2026-11-28,INR,200.00,0.00,0.00,0.00,200.00,GW-STL-RACE-2,100.00\n",
+                "STL-LIVE-RACE,2026-11-28,INR,200.00,0.00,0.00,0.00,200.00,GW-STL-RACE-3,100.00\n",
+                "STL-AFTER-OK,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-STL-RACE-4,100.00\n",
+            ]
+        )
+
+        loser_preloaded = threading.Event()
+        winner_committed = threading.Event()
+        state: dict[str, object] = {"winner_status": None, "winner_err": None}
+
+        orig_fetch_stl = settlement_services._fetch_bank_settlements_by_ref
+
+        def _sync_fetch_stl(candidates: set[str]):
+            res = orig_fetch_stl(candidates)
+            if threading.current_thread() is threading.main_thread():
+                loser_preloaded.set()
+                self.assertTrue(winner_committed.wait(timeout=10))
+            return res
+
+        def _run_winner() -> None:
+            try:
+                self.assertTrue(loser_preloaded.wait(timeout=10))
+                winner_client = APIClient()
+                winner_client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+                up = SimpleUploadedFile("winner_race.csv", winner_csv.encode("utf-8"), content_type="text/csv")
+                resp = winner_client.post(
+                    reverse("import-bank-settlements"),
+                    data={"file": up},
+                    format="multipart",
+                )
+                state["winner_status"] = resp.status_code
+            except Exception as exc:  # pragma: no cover
+                state["winner_err"] = exc
+            finally:
+                winner_committed.set()
+                connections.close_all()
+
+        winner_thread = threading.Thread(target=_run_winner)
+        winner_thread.start()
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        loser_file = SimpleUploadedFile("loser_race.csv", loser_csv.encode("utf-8"), content_type="text/csv")
+        with patch(
+            "apps.payments.settlement_services._fetch_bank_settlements_by_ref",
+            side_effect=_sync_fetch_stl,
+        ):
+            loser_res = self.client.post(
+                reverse("import-bank-settlements"),
+                data={"file": loser_file},
+                format="multipart",
+            )
+        winner_thread.join(timeout=10)
+
+        self.assertIsNone(state["winner_err"])
+        self.assertEqual(state["winner_status"], status.HTTP_201_CREATED)
+        self.assertEqual(loser_res.status_code, status.HTTP_201_CREATED, loser_res.data)
+        self.assertEqual(loser_res.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(loser_res.data["successful_records"], 2)
+        self.assertEqual(loser_res.data["failed_records"], 2)
+        self.assertEqual(loser_res.data["settlements_created"], 2)
+        self.assertEqual(len(loser_res.data["errors"]), 2)
+
+        # Winner's STL-LIVE-RACE stays attached to winner batch; loser kept STL-BEFORE-OK and STL-AFTER-OK
+        winner_stl = BankSettlement.objects.get(settlement_reference="STL-LIVE-RACE")
+        self.assertEqual(winner_stl.import_batch.file_name, "winner_race.csv")
+        self.assertEqual(winner_stl.items.count(), 1)
+        self.assertTrue(BankSettlement.objects.filter(settlement_reference="STL-BEFORE-OK").exists())
+        self.assertTrue(BankSettlement.objects.filter(settlement_reference="STL-AFTER-OK").exists())
+
+    def test_item_unique_violation_in_savepoint_preserves_siblings(self) -> None:
+        """Real PostgreSQL UniqueViolation on payments_bank_item_unique_settle_gw rolls back only that row."""
+        for idx in (1, 2):
+            GatewayTransaction.objects.create(
+                gateway_transaction_id=f"GW-IUV-{idx}",
+                order_id=f"ORD-IUV-{idx}",
+                amount=Decimal("100.00"),
+                currency="INR",
+                payment_status="SUCCESS",
+                transaction_date=datetime(2026, 11, 28, 10, idx, tzinfo=timezone.utc),
+                created_by=self.finance,
+            )
+
+        csv_body = (
+            "settlement_reference,settlement_date,currency,gross_amount,fee_amount,"
+            "refund_amount,adjustment_amount,net_amount,gateway_transaction_id,item_amount\n"
+            "STL-IUV-1,2026-11-28,INR,200.00,0.00,0.00,0.00,200.00,GW-IUV-1,100.00\n"
+            "STL-IUV-1,2026-11-28,INR,200.00,0.00,0.00,0.00,200.00,GW-IUV-1,100.00\n"
+            "STL-IUV-2,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-IUV-2,100.00\n"
+        )
+
+        # Bypass in-memory seen_settlement_gw_pairs on row 2 so PostgreSQL enforces payments_bank_item_unique_settle_gw
+        orig_process = settlement_services._process_settlement_row
+
+        class _NeverContainsSet(set):
+            def __contains__(self, item) -> bool:
+                return False
+
+        def _with_bypassed_seen(*, seen_settlement_gw_pairs, **kwargs):
+            return orig_process(seen_settlement_gw_pairs=_NeverContainsSet(seen_settlement_gw_pairs), **kwargs)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        uploaded = SimpleUploadedFile("item_uv_race.csv", csv_body.encode("utf-8"), content_type="text/csv")
+        with patch(
+            "apps.payments.settlement_services._process_settlement_row",
+            side_effect=_with_bypassed_seen,
+        ):
+            res = self.client.post(
+                reverse("import-bank-settlements"),
+                data={"file": uploaded},
+                format="multipart",
+            )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        self.assertEqual(res.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(res.data["successful_records"], 2)
+        self.assertEqual(res.data["failed_records"], 1)
+        self.assertEqual(res.data["settlements_created"], 2)
+        self.assertEqual(BankSettlement.objects.count(), 2)
+        self.assertEqual(BankSettlementItem.objects.count(), 2)
+
+    def test_unexpected_integrity_error_propagates_and_rolls_back_entire_batch(self) -> None:
+        """Unrelated IntegrityError (non-target constraint) is never masked as row duplicate and rolls back batch."""
+        for idx in (1, 2):
+            GatewayTransaction.objects.create(
+                gateway_transaction_id=f"GW-UIE-{idx}",
+                order_id=f"ORD-UIE-{idx}",
+                amount=Decimal("100.00"),
+                currency="INR",
+                payment_status="SUCCESS",
+                transaction_date=datetime(2026, 11, 28, 11, idx, tzinfo=timezone.utc),
+                created_by=self.finance,
+            )
+
+        class _UnrelatedUniqueViolation(psycopg.errors.UniqueViolation):
+            sqlstate = "23505"
+            diag = SimpleNamespace(constraint_name="unrelated_table_unique_key")
+
+        unrelated_err = IntegrityError("unexpected unrelated integrity violation")
+        unrelated_err.__cause__ = _UnrelatedUniqueViolation("unrelated key conflict")
+
+        orig_item_save = BankSettlementItem.save
+        calls = {"count": 0}
+
+        def _fail_second_with_unrelated_integrity(item_self, *args, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise unrelated_err
+            return orig_item_save(item_self, *args, **kwargs)
+
+        csv_body = (
+            "settlement_reference,settlement_date,currency,gross_amount,fee_amount,"
+            "refund_amount,adjustment_amount,net_amount,gateway_transaction_id,item_amount\n"
+            "STL-UIE-1,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-UIE-1,100.00\n"
+            "STL-UIE-2,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-UIE-2,100.00\n"
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        uploaded = SimpleUploadedFile("unrelated_ie.csv", csv_body.encode("utf-8"), content_type="text/csv")
+
+        with patch.object(BankSettlementItem, "save", _fail_second_with_unrelated_integrity):
+            with self.assertRaises(IntegrityError):
+                self.client.post(
+                    reverse("import-bank-settlements"),
+                    data={"file": uploaded},
+                    format="multipart",
+                )
+
+        batch = ImportBatch.objects.get(file_name="unrelated_ie.csv")
+        self.assertEqual(batch.import_status, ImportBatch.ImportStatus.FAILED)
+        self.assertEqual(BankSettlement.objects.count(), 0)
+        self.assertEqual(BankSettlementItem.objects.count(), 0)
+        self.assertEqual(AuditLog.objects.filter(action="BANK_SETTLEMENT_CREATED").count(), 0)
+        self.assertEqual(AuditLog.objects.filter(action="BANK_SETTLEMENT_IMPORTED").count(), 0)
 
 
 class StaleImportBatchRecoveryAuthorizationTests(APITransactionTestCase):

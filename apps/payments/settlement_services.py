@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Sum
 from rest_framework import status
 from rest_framework.exceptions import APIException, ValidationError
@@ -31,7 +31,13 @@ from apps.payments.models import (
     BankSettlementItem,
     GatewayTransaction,
 )
+from apps.payments.services import (
+    BANK_SETTLEMENT_ITEM_UNIQUE_CONSTRAINTS,
+    BANK_SETTLEMENT_REF_UNIQUE_CONSTRAINTS,
+    is_expected_unique_violation,
+)
 from apps.payments.validators import (
+    MAX_IDENTIFIER_LENGTH,
     validate_payment_currency,
     validate_transaction_identifier,
 )
@@ -40,6 +46,8 @@ from apps.users.models import User
 from apps.users.permissions import IsAdminOrFinanceRole, require_active_user_actor
 
 logger = logging.getLogger(__name__)
+
+_LOOKUP_CHUNK_SIZE = 5000
 
 BANK_CSV_HEADERS = (
     "settlement_reference",
@@ -157,20 +165,67 @@ def _header_matches_existing(settlement: BankSettlement, parsed_header: dict) ->
     )
 
 
+def _format_django_validation_error(exc: DjangoValidationError) -> str:
+    """Flatten a Django ValidationError into a concise, safe row-error message."""
+    if hasattr(exc, "message_dict"):
+        messages: list[str] = []
+        for val in exc.message_dict.values():
+            if isinstance(val, list):
+                messages.extend(str(item) for item in val)
+            else:
+                messages.append(str(val))
+        return "; ".join(messages) or "Row validation failed."
+    return "; ".join(str(msg) for msg in exc.messages) or "Row validation failed."
+
+
+def _fetch_gateway_transactions_by_id(
+    candidates: set[str],
+) -> dict[str, GatewayTransaction]:
+    """Preload existing GatewayTransaction rows in bounded chunks of candidate IDs."""
+    if not candidates:
+        return {}
+    existing: dict[str, GatewayTransaction] = {}
+    candidate_list = list(candidates)
+    for start in range(0, len(candidate_list), _LOOKUP_CHUNK_SIZE):
+        chunk = candidate_list[start : start + _LOOKUP_CHUNK_SIZE]
+        for gw_txn in GatewayTransaction.objects.filter(gateway_transaction_id__in=chunk):
+            existing[gw_txn.gateway_transaction_id] = gw_txn
+    return existing
+
+
+def _fetch_bank_settlements_by_ref(
+    candidates: set[str],
+) -> dict[str, BankSettlement]:
+    """Preload existing BankSettlement rows in bounded chunks of candidate references."""
+    if not candidates:
+        return {}
+    existing: dict[str, BankSettlement] = {}
+    candidate_list = list(candidates)
+    for start in range(0, len(candidate_list), _LOOKUP_CHUNK_SIZE):
+        chunk = candidate_list[start : start + _LOOKUP_CHUNK_SIZE]
+        for settlement in BankSettlement.objects.filter(settlement_reference__in=chunk):
+            existing[settlement.settlement_reference] = settlement
+    return existing
+
+
 def _process_settlement_row(
     *,
     row_number: int,
     raw_row: dict[str, str] | None,
     batch: ImportBatch,
     user,
+    gateway_txns_by_id: dict[str, GatewayTransaction],
     settlement_cache: dict[str, BankSettlement],
     seen_settlement_gw_pairs: set[tuple[str, int]],
+    conflicted_settlement_refs: set[str],
 ) -> bool:
     """
     Validate one CSV row and atomically persist header (if needed) + BankSettlementItem.
 
-    Validates all header and item fields AND looks up GatewayTransaction BEFORE creating
-    any BankSettlement so an invalid item never leaves an orphan BankSettlement header.
+    Validates all header and item fields AND resolves preloaded GatewayTransaction BEFORE
+    creating any BankSettlement so an invalid item never leaves an orphan header. Updates
+    `settlement_cache` and `seen_settlement_gw_pairs` only after both DB persistence and
+    AuditLog creation succeed inside the active savepoint.
     Returns True if a new BankSettlement header was created, False if reused.
     """
     if raw_row is None:
@@ -196,19 +251,19 @@ def _process_settlement_row(
         msg = exc.message if isinstance(exc, CsvValidationError) else "; ".join(exc.messages)
         raise BankRowValidationError(msg) from exc
 
-    gateway_txn = GatewayTransaction.objects.filter(
-        gateway_transaction_id=gateway_txn_id
-    ).first()
+    gateway_txn = gateway_txns_by_id.get(gateway_txn_id)
     if gateway_txn is None:
         raise BankRowValidationError(
             f"Unknown gateway_transaction_id '{gateway_txn_id}'."
         )
 
+    if settlement_ref in conflicted_settlement_refs:
+        raise BankRowValidationError(
+            f"Settlement reference '{settlement_ref}' was already imported "
+            "and cannot be overwritten."
+        )
+
     existing_settlement = settlement_cache.get(settlement_ref)
-    if existing_settlement is None:
-        existing_settlement = BankSettlement.objects.filter(
-            settlement_reference=settlement_ref
-        ).first()
 
     if existing_settlement is not None:
         if existing_settlement.import_batch_id != batch.id:
@@ -220,12 +275,7 @@ def _process_settlement_row(
             raise BankRowValidationError(
                 f"Settlement header values for '{settlement_ref}' do not match earlier rows in this file."
             )
-        if (settlement_ref, gateway_txn.id) in seen_settlement_gw_pairs or (
-            BankSettlementItem.objects.filter(
-                settlement=existing_settlement,
-                gateway_transaction=gateway_txn,
-            ).exists()
-        ):
+        if (settlement_ref, gateway_txn.id) in seen_settlement_gw_pairs:
             raise BankRowValidationError(
                 f"Duplicate gateway_transaction_id '{gateway_txn_id}' within settlement '{settlement_ref}'."
             )
@@ -237,7 +287,10 @@ def _process_settlement_row(
             import_batch=batch,
             created_by=user,
         )
-        settlement.full_clean()
+        try:
+            settlement.full_clean_for_import()
+        except DjangoValidationError as exc:
+            raise BankRowValidationError(_format_django_validation_error(exc)) from exc
         settlement.save()
         record_audit_log(
             user=user,
@@ -266,7 +319,10 @@ def _process_settlement_row(
         item_amount=item_amount,
         row_number=row_number,
     )
-    item.full_clean()
+    try:
+        item.full_clean_for_import()
+    except DjangoValidationError as exc:
+        raise BankRowValidationError(_format_django_validation_error(exc)) from exc
     item.save()
 
     settlement_cache[settlement_ref] = settlement
@@ -321,18 +377,34 @@ def import_bank_settlements_csv(*, user, uploaded_file) -> dict:
             fail_import_batch(batch=locked_batch, reason=exc.message, user=validated_user)
         raise ValidationError({"file": exc.message, "batch_id": batch.id}) from exc
 
+    candidate_gw_txn_ids: set[str] = set()
+    candidate_settlement_refs: set[str] = set()
+    for _, raw_row in parsed_rows:
+        if raw_row is None or "__row_error__" in raw_row:
+            continue
+        raw_gw = (raw_row.get("gateway_transaction_id") or "").strip()
+        raw_stl = (raw_row.get("settlement_reference") or "").strip()
+        if raw_gw and len(raw_gw) <= MAX_IDENTIFIER_LENGTH:
+            candidate_gw_txn_ids.add(raw_gw)
+        if raw_stl and len(raw_stl) <= MAX_IDENTIFIER_LENGTH:
+            candidate_settlement_refs.add(raw_stl)
+
     row_errors: list[dict] = []
     successful_records = 0
     failed_records = 0
     settlements_created = 0
     settlement_cache: dict[str, BankSettlement] = {}
     seen_settlement_gw_pairs: set[tuple[str, int]] = set()
+    conflicted_settlement_refs: set[str] = set()
 
     try:
         with transaction.atomic():
             batch = ImportBatch.objects.select_for_update().get(pk=batch.pk)
             if batch.import_status != ImportBatch.ImportStatus.PROCESSING:
                 raise _BatchNotProcessingError(batch.import_status)
+
+            gateway_txns_by_id = _fetch_gateway_transactions_by_id(candidate_gw_txn_ids)
+            settlement_cache.update(_fetch_bank_settlements_by_ref(candidate_settlement_refs))
 
             for row_number, raw_row in parsed_rows:
                 try:
@@ -342,8 +414,10 @@ def import_bank_settlements_csv(*, user, uploaded_file) -> dict:
                             raw_row=raw_row,
                             batch=batch,
                             user=validated_user,
+                            gateway_txns_by_id=gateway_txns_by_id,
                             settlement_cache=settlement_cache,
                             seen_settlement_gw_pairs=seen_settlement_gw_pairs,
+                            conflicted_settlement_refs=conflicted_settlement_refs,
                         )
                         successful_records += 1
                         if created_header:
@@ -352,6 +426,45 @@ def import_bank_settlements_csv(*, user, uploaded_file) -> dict:
                     failed_records += 1
                     if len(row_errors) < settings.MAX_IMPORT_ERROR_DETAILS:
                         row_errors.append({"row": row_number, "error": exc.message})
+                except IntegrityError as exc:
+                    if is_expected_unique_violation(
+                        exc,
+                        expected_constraints=BANK_SETTLEMENT_REF_UNIQUE_CONSTRAINTS,
+                    ):
+                        failed_records += 1
+                        conflicted_ref = (
+                            (raw_row.get("settlement_reference") or "").strip()
+                            if isinstance(raw_row, dict)
+                            else ""
+                        )
+                        if conflicted_ref:
+                            conflicted_settlement_refs.add(conflicted_ref)
+                        if len(row_errors) < settings.MAX_IMPORT_ERROR_DETAILS:
+                            row_errors.append(
+                                {
+                                    "row": row_number,
+                                    "error": (
+                                        f"Settlement reference '{conflicted_ref}' was already "
+                                        "imported and cannot be overwritten."
+                                    )
+                                    if conflicted_ref
+                                    else "Settlement reference already exists and cannot be overwritten.",
+                                }
+                            )
+                    elif is_expected_unique_violation(
+                        exc,
+                        expected_constraints=BANK_SETTLEMENT_ITEM_UNIQUE_CONSTRAINTS,
+                    ):
+                        failed_records += 1
+                        if len(row_errors) < settings.MAX_IMPORT_ERROR_DETAILS:
+                            row_errors.append(
+                                {
+                                    "row": row_number,
+                                    "error": "Duplicate gateway transaction for this settlement already exists.",
+                                }
+                            )
+                    else:
+                        raise
 
             total_records = successful_records + failed_records
             if successful_records == 0:

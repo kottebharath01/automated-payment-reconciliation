@@ -35,11 +35,14 @@ from apps.payments.models import (
 )
 from apps.payments.parsers import DecimalSafeJSONParser
 from apps.payments.services import (
+    BANK_SETTLEMENT_ITEM_UNIQUE_CONSTRAINTS,
+    BANK_SETTLEMENT_REF_UNIQUE_CONSTRAINTS,
     BUSINESS_UNIQUE_CONSTRAINTS,
     DuplicateTransactionError,
     _is_expected_unique_violation,
     create_business_transaction,
     create_gateway_transaction,
+    is_expected_unique_violation,
 )
 from apps.users.models import AuditLog, User
 
@@ -1801,6 +1804,189 @@ class BankSettlementModelAndOrmTests(TestCase):
             self.assertFalse(ma.has_add_permission(req))
             self.assertFalse(ma.has_change_permission(req))
             self.assertFalse(ma.has_delete_permission(req))
+
+    def test_full_clean_for_import_preserves_invariants_and_executes_zero_queries(self) -> None:
+        """
+        full_clean_for_import() enforces all field, required-FK, monetary, precision,
+        formula, batch, and row_number invariants with 0 SQL queries when using the
+        importer's locked ImportBatch and validated User objects, leaving full_clean() unchanged.
+        """
+        with transaction.atomic():
+            locked_batch = ImportBatch.objects.select_for_update().get(pk=self.bank_batch.pk)
+            validated_user = User.objects.get(pk=self.user.pk)
+
+            stl = BankSettlement(
+                settlement_reference="STL-IMPORT-CLEAN-1",
+                settlement_date=date(2026, 11, 28),
+                currency="INR",
+                gross_amount=Decimal("100.00"),
+                fee_amount=Decimal("5.00"),
+                refund_amount=Decimal("0.00"),
+                adjustment_amount=Decimal("0.00"),
+                net_amount=Decimal("95.00"),
+                import_batch=locked_batch,
+                created_by=validated_user,
+            )
+            with self.assertNumQueries(0):
+                stl.full_clean_for_import()
+            stl.save()
+
+            # Ordinary full_clean() remains unchanged and still runs DB checks (FKs, unique, CheckConstraints)
+            stl_full = self._make_settlement(
+                settlement_reference="STL-FULL-CLEAN-UNCHANGED",
+                import_batch=locked_batch,
+                created_by=validated_user,
+            )
+            with self.assertNumQueries(21):  # 9 SELECTs (FKs + unique + 6 CheckConstraints) + 12 savepoints inside atomic()
+                stl_full.full_clean()
+
+            # Item exact importer construction runs 0 queries under full_clean_for_import()
+            item = BankSettlementItem(
+                settlement=stl,
+                gateway_transaction=self.gw_txn,
+                item_amount=Decimal("10.500"),
+                row_number=2,
+            )
+            with self.assertNumQueries(0):
+                item.full_clean_for_import()
+            self.assertEqual(item.item_amount, Decimal("10.50"))
+            with self.assertNumQueries(9):  # 5 SELECTs (FKs + UniqueConstraint + 2 CheckConstraints) + 4 savepoints
+                item.full_clean()
+
+        # Required FK IDs cannot be None
+        for missing_fk in ({"import_batch": None}, {"created_by": None}):
+            bad_stl = self._make_settlement(settlement_reference="STL-MISS-FK", **missing_fk)
+            with self.assertRaises(DjangoValidationError):
+                bad_stl.full_clean_for_import()
+
+        for missing_item_fk in ({"settlement": None}, {"gateway_transaction": None}):
+            bad_item_kwargs = {
+                "settlement": stl,
+                "gateway_transaction": self.gw_txn,
+                "item_amount": Decimal("10.00"),
+                "row_number": 2,
+                **missing_item_fk,
+            }
+            with self.assertRaises(DjangoValidationError):
+                BankSettlementItem(**bad_item_kwargs).full_clean_for_import()
+
+        # Field, currency, precision, sign, formula, batch source/status, and row_number invariants
+        wrong_source_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="wrong_src.csv",
+            file_hash=hashlib.sha256(b"wrong-src-bank-clean").hexdigest(),
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+        )
+        failed_bank_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="failed_src.csv",
+            file_hash=hashlib.sha256(b"failed-src-bank-clean").hexdigest(),
+            import_status=ImportBatch.ImportStatus.FAILED,
+        )
+
+        for bad_kwargs in (
+            {"settlement_reference": ""},
+            {"settlement_reference": "   "},
+            {"settlement_reference": "S" * 101},
+            {"currency": "EUR"},
+            {"currency": "inr"},
+            {"settlement_date": "28-11-2026"},
+            {"settlement_date": None},
+            {"gross_amount": Decimal("0.00")},
+            {"gross_amount": Decimal("-1.00")},
+            {"fee_amount": Decimal("-0.01")},
+            {"refund_amount": Decimal("-0.01")},
+            {"gross_amount": Decimal("10.555"), "net_amount": Decimal("5.555")},
+            {"adjustment_amount": 5.0},
+            {"adjustment_amount": True},
+            {"net_amount": Decimal("90.00")},
+            {"import_batch": wrong_source_batch},
+            {"import_batch": failed_bank_batch},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(DjangoValidationError):
+                    self._make_settlement(**bad_kwargs).full_clean_for_import()
+
+        for bad_item_kwargs in (
+            {"item_amount": Decimal("0.00")},
+            {"item_amount": Decimal("-1.00")},
+            {"item_amount": Decimal("10.555")},
+            {"item_amount": 10.0},
+            {"item_amount": True},
+            {"row_number": 1},
+            {"row_number": 0},
+        ):
+            kwargs = {
+                "settlement": stl,
+                "gateway_transaction": self.gw_txn,
+                "item_amount": Decimal("10.00"),
+                "row_number": 2,
+                **bad_item_kwargs,
+            }
+            with self.assertRaises(DjangoValidationError):
+                BankSettlementItem(**kwargs).full_clean_for_import()
+
+    def test_bank_unique_constraint_detection_is_narrowly_scoped(self) -> None:
+        """is_expected_unique_violation() matches only exact bank settlement/item unique constraints."""
+        from types import SimpleNamespace
+        from psycopg import errors as psycopg_errors
+
+        class _RefUnique(psycopg_errors.UniqueViolation):
+            sqlstate = "23505"
+            diag = SimpleNamespace(constraint_name="bank_settlements_settlement_reference_key")
+
+        class _ItemUnique(psycopg_errors.UniqueViolation):
+            sqlstate = "23505"
+            diag = SimpleNamespace(constraint_name="payments_bank_item_unique_settle_gw")
+
+        class _OtherUnique(psycopg_errors.UniqueViolation):
+            sqlstate = "23505"
+            diag = SimpleNamespace(constraint_name="audit_logs_pkey")
+
+        ref_err = IntegrityError("ref dup")
+        ref_err.__cause__ = _RefUnique("dup")
+        self.assertTrue(
+            is_expected_unique_violation(
+                ref_err,
+                expected_constraints=BANK_SETTLEMENT_REF_UNIQUE_CONSTRAINTS,
+            )
+        )
+        self.assertFalse(
+            is_expected_unique_violation(
+                ref_err,
+                expected_constraints=BANK_SETTLEMENT_ITEM_UNIQUE_CONSTRAINTS,
+            )
+        )
+
+        item_err = IntegrityError("item dup")
+        item_err.__cause__ = _ItemUnique("dup")
+        self.assertTrue(
+            is_expected_unique_violation(
+                item_err,
+                expected_constraints=BANK_SETTLEMENT_ITEM_UNIQUE_CONSTRAINTS,
+            )
+        )
+        self.assertFalse(
+            is_expected_unique_violation(
+                item_err,
+                expected_constraints=BANK_SETTLEMENT_REF_UNIQUE_CONSTRAINTS,
+            )
+        )
+
+        other_unique = IntegrityError("other unique")
+        other_unique.__cause__ = _OtherUnique("dup")
+        self.assertFalse(
+            is_expected_unique_violation(
+                other_unique,
+                expected_constraints=BANK_SETTLEMENT_REF_UNIQUE_CONSTRAINTS
+                | BANK_SETTLEMENT_ITEM_UNIQUE_CONSTRAINTS,
+            )
+        )
 
 
 class BankSettlementReadApiTests(APITestCase):
