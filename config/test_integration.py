@@ -1,6 +1,7 @@
 """Phase 9.3 cross-module integration and end-to-end workflow tests."""
 
 import hashlib
+from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.cache import cache
@@ -27,6 +28,12 @@ from apps.users.models import AuditLog, User
 BANK_CSV_HEADER = (
     "settlement_reference,settlement_date,currency,gross_amount,fee_amount,"
     "refund_amount,adjustment_amount,net_amount,gateway_transaction_id,item_amount"
+)
+BUSINESS_CSV_HEADER = (
+    "business_transaction_id,order_id,amount,currency,payment_status,transaction_date"
+)
+GATEWAY_CSV_HEADER = (
+    "gateway_transaction_id,order_id,amount,currency,payment_status,transaction_date"
 )
 
 
@@ -177,10 +184,11 @@ class EndToEndWorkflowIntegrationTests(APITransactionTestCase):
         self.assertEqual(resp.status_code, expected_status, resp.data)
         return resp
 
-    def _upload_bank_csv(
+    def _upload_csv_endpoint(
         self,
         client: APIClient,
         *,
+        url_name: str,
         csv_text: str,
         file_name: str,
         expected_status: int | None = status.HTTP_201_CREATED,
@@ -191,13 +199,61 @@ class EndToEndWorkflowIntegrationTests(APITransactionTestCase):
             content_type="text/csv",
         )
         resp = client.post(
-            reverse("import-bank-settlements"),
+            reverse(url_name),
             data={"file": uploaded},
             format="multipart",
         )
         if expected_status is not None:
             self.assertEqual(resp.status_code, expected_status, resp.data)
         return resp
+
+    def _upload_business_csv(
+        self,
+        client: APIClient,
+        *,
+        csv_text: str,
+        file_name: str,
+        expected_status: int | None = status.HTTP_201_CREATED,
+    ):
+        return self._upload_csv_endpoint(
+            client,
+            url_name="import-business-transactions",
+            csv_text=csv_text,
+            file_name=file_name,
+            expected_status=expected_status,
+        )
+
+    def _upload_gateway_csv(
+        self,
+        client: APIClient,
+        *,
+        csv_text: str,
+        file_name: str,
+        expected_status: int | None = status.HTTP_201_CREATED,
+    ):
+        return self._upload_csv_endpoint(
+            client,
+            url_name="import-gateway-transactions",
+            csv_text=csv_text,
+            file_name=file_name,
+            expected_status=expected_status,
+        )
+
+    def _upload_bank_csv(
+        self,
+        client: APIClient,
+        *,
+        csv_text: str,
+        file_name: str,
+        expected_status: int | None = status.HTTP_201_CREATED,
+    ):
+        return self._upload_csv_endpoint(
+            client,
+            url_name="import-bank-settlements",
+            csv_text=csv_text,
+            file_name=file_name,
+            expected_status=expected_status,
+        )
 
     def test_complete_end_to_end_workflow_inr_usd_and_all_four_reports(self) -> None:
         """Execute auth -> user creation -> ingestion -> bank CSV -> reconciliation -> exceptions -> 4 reports."""
@@ -994,3 +1050,392 @@ class EndToEndWorkflowIntegrationTests(APITransactionTestCase):
             finance_user.delete()
         with self.assertRaises(ProtectedError):
             self.admin_user.delete()
+
+    def test_three_csv_imports_through_reconciliation_exceptions_and_all_reports(self) -> None:
+        """
+        Execute full CSV-only API pipeline without ORM source seeding:
+        Business CSV + Gateway CSV + Bank CSV -> Reconciliation -> Results -> Exceptions -> 4 Reports.
+        """
+        admin_client, _ = self._login_client(
+            username=self.admin_user.username,
+            password=self.admin_password,
+        )
+        finance_client, finance_user = self._create_finance_user_via_api(
+            admin_client,
+            username="csv_e2e_finance",
+            email="csv_e2e_finance@example.com",
+        )
+
+        # 1. Business Transactions CSV upload (3 INR + 1 USD)
+        business_csv = "\n".join(
+            [
+                BUSINESS_CSV_HEADER,
+                "BUS-CSV-1,ORD-CSV-E2E-1,100.00,INR,SUCCESS,2026-12-01T10:00:00Z",
+                "BUS-CSV-2,ORD-CSV-E2E-2,250.00,INR,SUCCESS,2026-12-01T11:00:00Z",
+                "BUS-CSV-3,ORD-CSV-E2E-3,150.00,INR,SUCCESS,2026-12-01T12:00:00Z",
+                "BUS-CSV-4,ORD-CSV-E2E-4,75.50,USD,SUCCESS,2026-12-01T13:00:00Z",
+            ]
+        )
+        bus_resp = self._upload_business_csv(
+            finance_client,
+            csv_text=business_csv,
+            file_name="business_e2e.csv",
+            expected_status=status.HTTP_201_CREATED,
+        )
+        self.assertEqual(bus_resp.data["source_type"], ImportBatch.SourceType.BUSINESS)
+        self.assertEqual(bus_resp.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(bus_resp.data["total_records"], 4)
+        self.assertEqual(bus_resp.data["successful_records"], 4)
+        self.assertEqual(bus_resp.data["failed_records"], 0)
+        self.assertEqual(bus_resp.data["transactions_created"], 4)
+        self.assertTrue(bus_resp.data["is_eligible_for_reconciliation"])
+        self.assertEqual(bus_resp.data["errors"], [])
+
+        bus_batch_id = bus_resp.data["batch_id"]
+        bus_batch_detail = finance_client.get(reverse("import-batch-detail", args=[bus_batch_id]))
+        self.assertEqual(bus_batch_detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(bus_batch_detail.data["uploaded_by"]["id"], finance_user.id)
+
+        bus_qs = BusinessTransaction.objects.filter(import_batch_id=bus_batch_id)
+        self.assertEqual(bus_qs.count(), 4)
+        self.assertTrue(all(t.created_by_id == finance_user.id for t in bus_qs))
+
+        # 2. Gateway Transactions CSV upload (3 INR including ORD-CSV-E2E-2 discrepancy + 1 USD)
+        gateway_csv = "\n".join(
+            [
+                GATEWAY_CSV_HEADER,
+                "GW-CSV-1,ORD-CSV-E2E-1,100.00,INR,SUCCESS,2026-12-01T10:05:00Z",
+                "GW-CSV-2,ORD-CSV-E2E-2,200.00,INR,SUCCESS,2026-12-01T11:05:00Z",
+                "GW-CSV-3,ORD-CSV-E2E-3,150.00,INR,SUCCESS,2026-12-01T12:05:00Z",
+                "GW-CSV-4,ORD-CSV-E2E-4,75.50,USD,SUCCESS,2026-12-01T13:05:00Z",
+            ]
+        )
+        gw_resp = self._upload_gateway_csv(
+            finance_client,
+            csv_text=gateway_csv,
+            file_name="gateway_e2e.csv",
+            expected_status=status.HTTP_201_CREATED,
+        )
+        self.assertEqual(gw_resp.data["source_type"], ImportBatch.SourceType.GATEWAY)
+        self.assertEqual(gw_resp.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(gw_resp.data["total_records"], 4)
+        self.assertEqual(gw_resp.data["successful_records"], 4)
+        self.assertEqual(gw_resp.data["failed_records"], 0)
+        self.assertEqual(gw_resp.data["transactions_created"], 4)
+        self.assertTrue(gw_resp.data["is_eligible_for_reconciliation"])
+        self.assertEqual(gw_resp.data["errors"], [])
+
+        gw_batch_id = gw_resp.data["batch_id"]
+        gw_batch_detail = finance_client.get(reverse("import-batch-detail", args=[gw_batch_id]))
+        self.assertEqual(gw_batch_detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(gw_batch_detail.data["uploaded_by"]["id"], finance_user.id)
+
+        gw_qs = GatewayTransaction.objects.filter(import_batch_id=gw_batch_id)
+        self.assertEqual(gw_qs.count(), 4)
+        self.assertTrue(all(t.created_by_id == finance_user.id for t in gw_qs))
+
+        # 3. Bank Settlement CSV upload (2 settlements, 4 items linking imported Gateway rows)
+        bank_csv = "\n".join(
+            [
+                BANK_CSV_HEADER,
+                "STL-CSV-INR,2026-12-01,INR,460.00,10.00,0.00,0.00,450.00,GW-CSV-1,100.00",
+                "STL-CSV-INR,2026-12-01,INR,460.00,10.00,0.00,0.00,450.00,GW-CSV-2,200.00",
+                "STL-CSV-INR,2026-12-01,INR,460.00,10.00,0.00,0.00,450.00,GW-CSV-3,140.00",
+                "STL-CSV-USD,2026-12-01,USD,75.50,2.50,0.00,0.00,73.00,GW-CSV-4,75.50",
+            ]
+        )
+        bank_resp = self._upload_bank_csv(
+            finance_client,
+            csv_text=bank_csv,
+            file_name="bank_e2e.csv",
+            expected_status=status.HTTP_201_CREATED,
+        )
+        self.assertEqual(bank_resp.data["source_type"], ImportBatch.SourceType.BANK)
+        self.assertEqual(bank_resp.data["import_status"], ImportBatch.ImportStatus.COMPLETED)
+        self.assertEqual(bank_resp.data["total_records"], 4)
+        self.assertEqual(bank_resp.data["successful_records"], 4)
+        self.assertEqual(bank_resp.data["failed_records"], 0)
+        self.assertEqual(bank_resp.data["settlements_created"], 2)
+        self.assertTrue(bank_resp.data["is_eligible_for_reconciliation"])
+        self.assertEqual(bank_resp.data["errors"], [])
+
+        bank_batch_id = bank_resp.data["batch_id"]
+        bank_batch_detail = finance_client.get(reverse("import-batch-detail", args=[bank_batch_id]))
+        self.assertEqual(bank_batch_detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(bank_batch_detail.data["uploaded_by"]["id"], finance_user.id)
+
+        stl_qs = BankSettlement.objects.filter(import_batch_id=bank_batch_id)
+        self.assertEqual(stl_qs.count(), 2)
+        self.assertTrue(all(s.created_by_id == finance_user.id for s in stl_qs))
+        stl_inr = stl_qs.get(settlement_reference="STL-CSV-INR")
+        stl_usd = stl_qs.get(settlement_reference="STL-CSV-USD")
+        self.assertEqual(BankSettlementItem.objects.filter(settlement=stl_inr).count(), 3)
+        self.assertEqual(BankSettlementItem.objects.filter(settlement=stl_usd).count(), 1)
+        self.assertEqual(
+            set(
+                BankSettlementItem.objects.filter(settlement=stl_inr).values_list(
+                    "gateway_transaction__gateway_transaction_id",
+                    flat=True,
+                )
+            ),
+            {"GW-CSV-1", "GW-CSV-2", "GW-CSV-3"},
+        )
+
+        # 4. Trigger reconciliation via API
+        run_resp = finance_client.post(
+            reverse("reconciliation-run-list-create"),
+            {"confirm_rerun": False},
+            format="json",
+        )
+        self.assertEqual(run_resp.status_code, status.HTTP_201_CREATED, run_resp.data)
+        run_id = run_resp.data["id"]
+        self.assertEqual(run_resp.data["run_status"], ReconciliationRun.RunStatus.COMPLETED)
+        self.assertFalse(run_resp.data["is_rerun"])
+        self.assertFalse(run_resp.data["has_partial_bank_import"])
+        self.assertEqual(run_resp.data["partial_import_warnings"], [])
+        self.assertEqual(run_resp.data["business_batch_count"], 1)
+        self.assertEqual(run_resp.data["gateway_batch_count"], 1)
+        self.assertEqual(run_resp.data["bank_batch_count"], 1)
+        self.assertEqual(run_resp.data["total_records"], 6)
+        self.assertEqual(run_resp.data["matched_count"], 3)
+        self.assertEqual(run_resp.data["mismatched_count"], 3)
+
+        scope = run_resp.data["snapshot_scope"]
+        self.assertEqual(scope["business_batch_ids"], [bus_batch_id])
+        self.assertEqual(scope["gateway_batch_ids"], [gw_batch_id])
+        self.assertEqual(scope["bank_batch_ids"], [bank_batch_id])
+        self.assertEqual(sorted(scope["business_transaction_ids"]), sorted(bus_qs.values_list("id", flat=True)))
+        self.assertEqual(sorted(scope["gateway_transaction_ids"]), sorted(gw_qs.values_list("id", flat=True)))
+        self.assertEqual(sorted(scope["bank_settlement_ids"]), sorted([stl_inr.id, stl_usd.id]))
+        self.assertEqual(len(scope["bank_settlement_item_ids"]), 4)
+
+        # 5. Retrieve and verify all 6 reconciliation results (4 ORDER_TRANSACTION + 2 SETTLEMENT_GROSS)
+        results_resp = finance_client.get(
+            reverse("reconciliation-result-list"),
+            {"reconciliation_run": str(run_id)},
+        )
+        self.assertEqual(results_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(results_resp.data["count"], 6)
+        order_results = {
+            row["order_id"]: row
+            for row in results_resp.data["results"]
+            if row["record_type"] == ReconciliationResult.RecordType.ORDER_TRANSACTION
+        }
+        gross_results = {
+            row["bank_settlement"]: row
+            for row in results_resp.data["results"]
+            if row["record_type"] == ReconciliationResult.RecordType.SETTLEMENT_GROSS
+        }
+        self.assertEqual(len(order_results), 4)
+        self.assertEqual(len(gross_results), 2)
+
+        r1 = order_results["ORD-CSV-E2E-1"]
+        self.assertEqual(r1["payment_match_status"], "MATCHED")
+        self.assertEqual(r1["settlement_match_status"], "INCLUDED")
+        self.assertEqual(r1["review_status"], "NOT_REQUIRED")
+        self.assertEqual(r1["business_currency"], "INR")
+        self.assertEqual(r1["gateway_currency"], "INR")
+        self.assertEqual(r1["settlement_currency"], "INR")
+        self.assertEqual(Decimal(r1["business_amount"]), Decimal("100.00"))
+        self.assertEqual(Decimal(r1["gateway_amount"]), Decimal("100.00"))
+        self.assertEqual(Decimal(r1["settlement_item_amount"]), Decimal("100.00"))
+        self.assertEqual(Decimal(r1["stage1_amount_difference"]), Decimal("0.00"))
+        self.assertEqual(Decimal(r1["stage2_amount_difference"]), Decimal("0.00"))
+
+        r2 = order_results["ORD-CSV-E2E-2"]
+        self.assertEqual(r2["payment_match_status"], "AMOUNT_MISMATCH")
+        self.assertEqual(r2["settlement_match_status"], "INCLUDED")
+        self.assertEqual(r2["review_status"], "OPEN")
+        self.assertEqual(r2["comparison_stage"], "PAYMENT")
+        self.assertEqual(Decimal(r2["business_amount"]), Decimal("250.00"))
+        self.assertEqual(Decimal(r2["gateway_amount"]), Decimal("200.00"))
+        self.assertEqual(Decimal(r2["settlement_item_amount"]), Decimal("200.00"))
+        self.assertEqual(Decimal(r2["stage1_amount_difference"]), Decimal("50.00"))
+        self.assertEqual(Decimal(r2["stage2_amount_difference"]), Decimal("0.00"))
+        self.assertEqual(Decimal(r2["amount_difference"]), Decimal("50.00"))
+
+        r3 = order_results["ORD-CSV-E2E-3"]
+        self.assertEqual(r3["payment_match_status"], "MATCHED")
+        self.assertEqual(r3["settlement_match_status"], "SETTLEMENT_AMOUNT_MISMATCH")
+        self.assertEqual(r3["review_status"], "OPEN")
+        self.assertEqual(r3["comparison_stage"], "SETTLEMENT")
+        self.assertEqual(Decimal(r3["business_amount"]), Decimal("150.00"))
+        self.assertEqual(Decimal(r3["gateway_amount"]), Decimal("150.00"))
+        self.assertEqual(Decimal(r3["settlement_item_amount"]), Decimal("140.00"))
+        self.assertEqual(Decimal(r3["stage1_amount_difference"]), Decimal("0.00"))
+        self.assertEqual(Decimal(r3["stage2_amount_difference"]), Decimal("10.00"))
+        self.assertEqual(Decimal(r3["amount_difference"]), Decimal("10.00"))
+
+        r4 = order_results["ORD-CSV-E2E-4"]
+        self.assertEqual(r4["payment_match_status"], "MATCHED")
+        self.assertEqual(r4["settlement_match_status"], "INCLUDED")
+        self.assertEqual(r4["review_status"], "NOT_REQUIRED")
+        self.assertEqual(r4["business_currency"], "USD")
+        self.assertEqual(r4["gateway_currency"], "USD")
+        self.assertEqual(r4["settlement_currency"], "USD")
+        self.assertEqual(Decimal(r4["business_amount"]), Decimal("75.50"))
+        self.assertEqual(Decimal(r4["gateway_amount"]), Decimal("75.50"))
+        self.assertEqual(Decimal(r4["settlement_item_amount"]), Decimal("75.50"))
+        self.assertEqual(Decimal(r4["stage1_amount_difference"]), Decimal("0.00"))
+        self.assertEqual(Decimal(r4["stage2_amount_difference"]), Decimal("0.00"))
+
+        g_inr = gross_results[stl_inr.id]
+        self.assertIsNone(g_inr["payment_match_status"])
+        self.assertEqual(g_inr["settlement_match_status"], "SETTLEMENT_AMOUNT_MISMATCH")
+        self.assertEqual(g_inr["review_status"], "OPEN")
+        self.assertEqual(g_inr["settlement_currency"], "INR")
+        self.assertEqual(Decimal(g_inr["settlement_item_amount"]), Decimal("440.00"))
+        self.assertEqual(Decimal(g_inr["stage2_amount_difference"]), Decimal("20.00"))
+        self.assertEqual(Decimal(g_inr["amount_difference"]), Decimal("20.00"))
+
+        g_usd = gross_results[stl_usd.id]
+        self.assertIsNone(g_usd["payment_match_status"])
+        self.assertEqual(g_usd["settlement_match_status"], "INCLUDED")
+        self.assertEqual(g_usd["review_status"], "NOT_REQUIRED")
+        self.assertEqual(g_usd["settlement_currency"], "USD")
+        self.assertEqual(Decimal(g_usd["settlement_item_amount"]), Decimal("75.50"))
+        self.assertEqual(Decimal(g_usd["stage2_amount_difference"]), Decimal("0.00"))
+
+        # 6. Verify generated exceptions and investigate + resolve Stage 1 mismatch
+        exc_resp = finance_client.get(
+            reverse("exception-list"),
+            {"reconciliation_run": str(run_id)},
+        )
+        self.assertEqual(exc_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(exc_resp.data["count"], 3)
+        self.assertTrue(all(row["review_status"] == "OPEN" for row in exc_resp.data["results"]))
+        self.assertEqual(
+            {row["order_id"] for row in exc_resp.data["results"] if row["order_id"] is not None},
+            {"ORD-CSV-E2E-2", "ORD-CSV-E2E-3"},
+        )
+        self.assertEqual(
+            {
+                row["bank_settlement"]
+                for row in exc_resp.data["results"]
+                if row["record_type"] == ReconciliationResult.RecordType.SETTLEMENT_GROSS
+            },
+            {stl_inr.id},
+        )
+
+        pay_exc_id = next(
+            row["id"] for row in exc_resp.data["results"] if row["order_id"] == "ORD-CSV-E2E-2"
+        )
+        inv_resp = finance_client.post(
+            reverse("exception-investigate", args=[pay_exc_id]),
+            {"investigation_notes": "Confirmed payment amount gap from CSV batches"},
+            format="json",
+        )
+        self.assertEqual(inv_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(inv_resp.data["review_status"], "INVESTIGATING")
+
+        resolve_resp = admin_client.post(
+            reverse("exception-resolve", args=[pay_exc_id]),
+            {"resolution_notes": "Approved payment variance adjustment"},
+            format="json",
+        )
+        self.assertEqual(resolve_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resolve_resp.data["review_status"], "RESOLVED")
+        self.assertEqual(len(resolve_resp.data["audit_history"]), 2)
+        self.assertEqual(
+            [ev["action"] for ev in resolve_resp.data["audit_history"]],
+            ["EXCEPTION_INVESTIGATION_STARTED", "EXCEPTION_RESOLVED"],
+        )
+
+        # 7. Verify all four report endpoints against the CSV-imported and reconciled dataset
+        # 7a. Financial Summary (both unfiltered and date-filtered)
+        for fin_params in ({}, {"date_from": "2026-12-01", "date_to": "2026-12-01"}):
+            fin_resp = finance_client.get(reverse("report-financial-summary"), fin_params)
+            self.assertEqual(fin_resp.status_code, status.HTTP_200_OK, fin_resp.data)
+            self.assertEqual(fin_resp.data["reconciliation_differences"]["scope_mode"], "latest_completed_run")
+            self.assertEqual(fin_resp.data["reconciliation_differences"]["scope_run_id"], run_id)
+
+            inr_src = fin_resp.data["source_totals"]["currencies"]["INR"]
+            self.assertEqual(inr_src["business_transactions"]["count"], 3)
+            self.assertEqual(Decimal(inr_src["business_transactions"]["total_amount"]), Decimal("500.00"))
+            self.assertEqual(inr_src["gateway_transactions"]["count"], 3)
+            self.assertEqual(Decimal(inr_src["gateway_transactions"]["total_amount"]), Decimal("450.00"))
+            self.assertEqual(inr_src["bank_settlements"]["count"], 1)
+            self.assertEqual(Decimal(inr_src["bank_settlements"]["gross_amount"]), Decimal("460.00"))
+            self.assertEqual(Decimal(inr_src["bank_settlements"]["fee_amount"]), Decimal("10.00"))
+            self.assertEqual(Decimal(inr_src["bank_settlements"]["refund_amount"]), Decimal("0.00"))
+            self.assertEqual(Decimal(inr_src["bank_settlements"]["adjustment_amount"]), Decimal("0.00"))
+            self.assertEqual(Decimal(inr_src["bank_settlements"]["net_amount"]), Decimal("450.00"))
+            self.assertEqual(inr_src["same_currency_settlement_items"]["item_count"], 3)
+            self.assertEqual(Decimal(inr_src["same_currency_settlement_items"]["total_item_amount"]), Decimal("440.00"))
+
+            usd_src = fin_resp.data["source_totals"]["currencies"]["USD"]
+            self.assertEqual(usd_src["business_transactions"]["count"], 1)
+            self.assertEqual(Decimal(usd_src["business_transactions"]["total_amount"]), Decimal("75.50"))
+            self.assertEqual(usd_src["gateway_transactions"]["count"], 1)
+            self.assertEqual(Decimal(usd_src["gateway_transactions"]["total_amount"]), Decimal("75.50"))
+            self.assertEqual(usd_src["bank_settlements"]["count"], 1)
+            self.assertEqual(Decimal(usd_src["bank_settlements"]["gross_amount"]), Decimal("75.50"))
+            self.assertEqual(Decimal(usd_src["bank_settlements"]["fee_amount"]), Decimal("2.50"))
+            self.assertEqual(Decimal(usd_src["bank_settlements"]["net_amount"]), Decimal("73.00"))
+            self.assertEqual(usd_src["same_currency_settlement_items"]["item_count"], 1)
+            self.assertEqual(Decimal(usd_src["same_currency_settlement_items"]["total_item_amount"]), Decimal("75.50"))
+
+            inr_diff = fin_resp.data["reconciliation_differences"]["currencies"]["INR"]
+            self.assertEqual(inr_diff["stage1_payment"]["comparable_count"], 3)
+            self.assertEqual(inr_diff["stage1_payment"]["discrepancy_count"], 1)
+            self.assertEqual(Decimal(inr_diff["stage1_payment"]["net_signed_difference"]), Decimal("50.00"))
+            self.assertEqual(Decimal(inr_diff["stage1_payment"]["sum_absolute_differences"]), Decimal("50.00"))
+            self.assertEqual(inr_diff["stage2_order_settlement"]["comparable_count"], 3)
+            self.assertEqual(inr_diff["stage2_order_settlement"]["discrepancy_count"], 1)
+            self.assertEqual(Decimal(inr_diff["stage2_order_settlement"]["net_signed_difference"]), Decimal("10.00"))
+            self.assertEqual(Decimal(inr_diff["stage2_order_settlement"]["sum_absolute_differences"]), Decimal("10.00"))
+            self.assertEqual(inr_diff["stage2_settlement_gross"]["comparable_count"], 1)
+            self.assertEqual(inr_diff["stage2_settlement_gross"]["discrepancy_count"], 1)
+            self.assertEqual(Decimal(inr_diff["stage2_settlement_gross"]["net_signed_difference"]), Decimal("20.00"))
+            self.assertEqual(Decimal(inr_diff["stage2_settlement_gross"]["sum_absolute_differences"]), Decimal("20.00"))
+
+            usd_diff = fin_resp.data["reconciliation_differences"]["currencies"]["USD"]
+            for stage_name in ("stage1_payment", "stage2_order_settlement", "stage2_settlement_gross"):
+                self.assertEqual(usd_diff[stage_name]["comparable_count"], 1)
+                self.assertEqual(usd_diff[stage_name]["discrepancy_count"], 0)
+                self.assertEqual(Decimal(usd_diff[stage_name]["net_signed_difference"]), Decimal("0.00"))
+                self.assertEqual(Decimal(usd_diff[stage_name]["sum_absolute_differences"]), Decimal("0.00"))
+
+        # 7b. Import Summary
+        imp_resp = finance_client.get(reverse("report-import-summary"))
+        self.assertEqual(imp_resp.status_code, status.HTTP_200_OK, imp_resp.data)
+        self.assertEqual(imp_resp.data["batches"]["total_batches"], 3)
+        self.assertEqual(imp_resp.data["batches"]["completed_batches"], 3)
+        self.assertEqual(imp_resp.data["batches"]["failed_batches"], 0)
+        self.assertEqual(imp_resp.data["batches"]["partial_batches"], 0)
+        self.assertEqual(imp_resp.data["batches"]["total_records"], 12)
+        self.assertEqual(imp_resp.data["batches"]["imported_records"], 12)
+        self.assertEqual(imp_resp.data["batches"]["rejected_records"], 0)
+        for src_type in ("BUSINESS", "GATEWAY", "BANK"):
+            src_blk = imp_resp.data["by_source_type"][src_type]
+            self.assertEqual(src_blk["total_batches"], 1)
+            self.assertEqual(src_blk["completed_batches"], 1)
+            self.assertEqual(src_blk["imported_records"], 4)
+            self.assertEqual(src_blk["rejected_records"], 0)
+
+        # 7c. Reconciliation Summary
+        recon_resp = finance_client.get(reverse("report-reconciliation-summary"))
+        self.assertEqual(recon_resp.status_code, status.HTTP_200_OK, recon_resp.data)
+        self.assertEqual(recon_resp.data["runs"]["total_runs"], 1)
+        self.assertEqual(recon_resp.data["runs"]["completed_runs"], 1)
+        self.assertEqual(recon_resp.data["runs"]["failed_runs"], 0)
+        self.assertEqual(recon_resp.data["results"]["scope_run_id"], run_id)
+        self.assertEqual(recon_resp.data["results"]["total_results"], 6)
+        self.assertEqual(recon_resp.data["results"]["fully_matched_orders"], 2)
+        self.assertEqual(recon_resp.data["results"]["matched_payment_transactions"], 3)
+        self.assertEqual(recon_resp.data["results"]["payment_mismatches"], 1)
+        self.assertEqual(recon_resp.data["results"]["order_settlement_mismatches"], 1)
+        self.assertEqual(recon_resp.data["results"]["clean_settlement_gross_records"], 1)
+        self.assertEqual(recon_resp.data["results"]["settlement_gross_mismatches"], 1)
+
+        # 7d. Exception Summary
+        exc_rep = finance_client.get(reverse("report-exception-summary"))
+        self.assertEqual(exc_rep.status_code, status.HTTP_200_OK, exc_rep.data)
+        self.assertEqual(exc_rep.data["scope_run_id"], run_id)
+        self.assertEqual(exc_rep.data["scope_run_status"], "COMPLETED")
+        self.assertEqual(exc_rep.data["totals"]["total_exceptions"], 3)
+        self.assertEqual(exc_rep.data["totals"]["resolved_count"], 1)
+        self.assertEqual(exc_rep.data["totals"]["open_count"], 2)
+        self.assertEqual(exc_rep.data["totals"]["investigating_count"], 0)
+        self.assertEqual(Decimal(exc_rep.data["resolution_statistics"]["resolution_rate_percent"]), Decimal("33.33"))
+        self.assertTrue(len(exc_rep.data["by_mismatch_reason"]) >= 1)
