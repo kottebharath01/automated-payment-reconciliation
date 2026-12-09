@@ -2225,6 +2225,127 @@ class ReconciliationServiceIntegrationAndConcurrencyTests(TransactionTestCase):
             run.results.filter(review_status=ReconciliationResult.ReviewStatus.OPEN).count(),
         )
 
+    def test_trigger_reconciliation_actor_validation_and_fresh_db_attribution(self) -> None:
+        """
+        Reject invalid, inactive, stale, deleted, unsaved, spoofed, and unauthorized actors
+        before acquiring advisory lock or writing runs/results/audit logs; accept active
+        ADMIN and FINANCE using fresh database attribution.
+        """
+        self._seed_sample_dataset()
+        baseline_audit_count = AuditLog.objects.count()
+
+        admin_actor = User.objects.create_user(
+            username="recon_svc_admin",
+            email="recon_svc_admin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        inactive_actor = User.objects.create_user(
+            username="recon_svc_inactive",
+            email="recon_svc_inactive@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+            is_active=False,
+        )
+        to_deactivate = User.objects.create_user(
+            username="recon_svc_stale_inactive",
+            email="recon_svc_stale_inactive@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        stale_inactive = User.objects.get(pk=to_deactivate.pk)
+        User.objects.filter(pk=to_deactivate.pk).update(is_active=False)
+
+        to_delete = User.objects.create_user(
+            username="recon_svc_deleted",
+            email="recon_svc_deleted@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_deleted = User.objects.get(pk=to_delete.pk)
+        to_delete.delete()
+
+        unsaved_user = User(
+            username="recon_svc_unsaved",
+            email="recon_svc_unsaved@example.com",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        spoofed_actor = SimpleNamespace(
+            pk=admin_actor.pk,
+            id=admin_actor.id,
+            username="spoofed_recon_admin",
+            is_authenticated=True,
+            is_active=True,
+            role=User.Role.ADMIN,
+        )
+
+        with patch(
+            "apps.reconciliation.services.reconciliation_advisory_lock",
+            wraps=reconciliation_advisory_lock,
+        ) as adv_lock_spy:
+            for bad_actor in (
+                None,
+                AnonymousUser(),
+                inactive_actor,
+                stale_inactive,
+                stale_deleted,
+                unsaved_user,
+                spoofed_actor,
+            ):
+                with self.subTest(bad_actor=bad_actor):
+                    with self.assertRaises(PermissionDenied):
+                        trigger_reconciliation(user=bad_actor)
+
+            # Persisted non-ADMIN/non-FINANCE (e.g., VIEWER) role is also rejected before lock acquisition.
+            viewer_db_record = User(
+                pk=self.user.pk,
+                username="recon_db_viewer",
+                email="recon_db_viewer@example.com",
+                role="VIEWER",
+                is_active=True,
+            )
+            with patch("apps.users.permissions.User.objects.filter") as mock_filter:
+                mock_filter.return_value.first.return_value = viewer_db_record
+                with self.assertRaises(PermissionDenied):
+                    trigger_reconciliation(user=self.user)
+
+            adv_lock_spy.assert_not_called()
+
+        self.assertEqual(ReconciliationRun.objects.count(), 0)
+        self.assertEqual(ReconciliationResult.objects.count(), 0)
+        self.assertEqual(AuditLog.objects.count(), baseline_audit_count)
+
+        # Active ADMIN succeeds and refreshes actor attributes from current DB state
+        stale_admin_ref = User.objects.get(pk=admin_actor.pk)
+        User.objects.filter(pk=admin_actor.pk).update(username="recon_svc_admin_renamed")
+        admin_run = trigger_reconciliation(user=stale_admin_ref, confirm_rerun=False)
+        self.assertEqual(admin_run.run_status, ReconciliationRun.RunStatus.COMPLETED)
+        self.assertEqual(admin_run.triggered_by_id, admin_actor.id)
+        self.assertEqual(admin_run.triggered_by.username, "recon_svc_admin_renamed")
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action__in=["RECONCILIATION_RUN_STARTED", "RECONCILIATION_RUN_COMPLETED"],
+                entity_id=str(admin_run.id),
+                user_id=admin_actor.id,
+            ).count(),
+            2,
+        )
+
+        # Active FINANCE succeeds on explicit rerun
+        finance_run = trigger_reconciliation(user=self.user, confirm_rerun=True)
+        self.assertEqual(finance_run.run_status, ReconciliationRun.RunStatus.COMPLETED)
+        self.assertTrue(finance_run.is_rerun)
+        self.assertEqual(finance_run.triggered_by_id, self.user.id)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action__in=["RECONCILIATION_RUN_STARTED", "RECONCILIATION_RUN_COMPLETED"],
+                entity_id=str(finance_run.id),
+                user_id=self.user.id,
+            ).count(),
+            2,
+        )
+
 
 def _create_phase6_users():
     """Create standard ADMIN and FINANCE test users alongside tokens."""

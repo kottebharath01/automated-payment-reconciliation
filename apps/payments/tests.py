@@ -5,10 +5,12 @@ import io
 import json
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.admin.sites import AdminSite
+from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, models as dj_models, transaction
 from django.db.models.deletion import ProtectedError
@@ -16,7 +18,7 @@ from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.authtoken.models import Token
-from rest_framework.exceptions import ParseError, ValidationError as DRFValidationError
+from rest_framework.exceptions import ParseError, PermissionDenied, ValidationError as DRFValidationError
 from rest_framework.test import APITestCase
 
 from apps.imports.models import ImportBatch
@@ -944,6 +946,231 @@ class PaymentServiceAndAuditTests(TestCase):
                     payment_status="SUCCESS",
                     transaction_date=self.aware_dt,
                 )
+
+    def test_payment_creation_services_actor_validation_and_attribution(self) -> None:
+        """
+        Verify create_business_transaction and create_gateway_transaction enforce DB-backed
+        ADMIN/FINANCE actor validation before duplicate checks/logging and use fresh DB attribution.
+        """
+        admin_actor = User.objects.create_user(
+            username="pay_svc_admin",
+            email="pay_svc_admin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        # Seed one existing record per model to verify rejected actors do not trigger duplicate logs.
+        existing_bus = create_business_transaction(
+            user=self.user,
+            business_transaction_id="BUS-ACT-EXIST",
+            order_id="ORD-ACT-EXIST",
+            amount="100.00",
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+        )
+        existing_gw = create_gateway_transaction(
+            user=self.user,
+            gateway_transaction_id="GW-ACT-EXIST",
+            order_id="ORD-ACT-EXIST",
+            amount="100.00",
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+        )
+        self.assertEqual(existing_bus.created_by_id, self.user.id)
+        self.assertEqual(existing_gw.created_by_id, self.user.id)
+
+        inactive_user = User.objects.create_user(
+            username="pay_svc_inactive",
+            email="pay_svc_inactive@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+            is_active=False,
+        )
+        to_deactivate = User.objects.create_user(
+            username="pay_svc_stale_inactive",
+            email="pay_svc_stale_inactive@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_inactive = User.objects.get(pk=to_deactivate.pk)
+        User.objects.filter(pk=to_deactivate.pk).update(is_active=False)
+
+        to_delete = User.objects.create_user(
+            username="pay_svc_deleted",
+            email="pay_svc_deleted@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        stale_deleted = User.objects.get(pk=to_delete.pk)
+        to_delete.delete()
+
+        unsaved_user = User(
+            username="pay_svc_unsaved",
+            email="pay_svc_unsaved@example.com",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        spoofed_actor = SimpleNamespace(
+            pk=admin_actor.pk,
+            id=admin_actor.id,
+            username="spoofed_pay_admin",
+            is_authenticated=True,
+            is_active=True,
+            role=User.Role.ADMIN,
+        )
+
+        baseline_bus_count = BusinessTransaction.objects.count()
+        baseline_gw_count = GatewayTransaction.objects.count()
+        baseline_audit_count = AuditLog.objects.count()
+
+        invalid_actors = (
+            None,
+            AnonymousUser(),
+            inactive_user,
+            stale_inactive,
+            stale_deleted,
+            unsaved_user,
+            spoofed_actor,
+        )
+        for bad_actor in invalid_actors:
+            for order_candidate in ("ORD-ACT-NEW", "ORD-ACT-EXIST"):
+                with self.assertRaises(PermissionDenied):
+                    create_business_transaction(
+                        user=bad_actor,
+                        business_transaction_id=f"BUS-REJ-{order_candidate}",
+                        order_id=order_candidate,
+                        amount="50.00",
+                        currency="INR",
+                        payment_status="SUCCESS",
+                        transaction_date=self.aware_dt,
+                    )
+                with self.assertRaises(PermissionDenied):
+                    create_gateway_transaction(
+                        user=bad_actor,
+                        gateway_transaction_id=f"GW-REJ-{order_candidate}",
+                        order_id=order_candidate,
+                        amount="50.00",
+                        currency="INR",
+                        payment_status="SUCCESS",
+                        transaction_date=self.aware_dt,
+                    )
+
+        viewer_db_record = User(
+            pk=self.user.pk,
+            username="pay_db_viewer",
+            email="pay_db_viewer@example.com",
+            role="VIEWER",
+            is_active=True,
+        )
+        with patch("apps.users.permissions.User.objects.filter") as mock_filter:
+            mock_filter.return_value.first.return_value = viewer_db_record
+            with self.assertRaises(PermissionDenied):
+                create_business_transaction(
+                    user=self.user,
+                    business_transaction_id="BUS-VIEWER-1",
+                    order_id="ORD-VIEWER-1",
+                    amount="50.00",
+                    currency="INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                )
+            with self.assertRaises(PermissionDenied):
+                create_gateway_transaction(
+                    user=self.user,
+                    gateway_transaction_id="GW-VIEWER-1",
+                    order_id="ORD-VIEWER-2",
+                    amount="50.00",
+                    currency="INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.aware_dt,
+                )
+
+        self.assertEqual(BusinessTransaction.objects.count(), baseline_bus_count)
+        self.assertEqual(GatewayTransaction.objects.count(), baseline_gw_count)
+        self.assertEqual(AuditLog.objects.count(), baseline_audit_count)
+
+        # Active ADMIN succeeds independently for both services using fresh DB attribution
+        stale_admin_ref = User.objects.get(pk=admin_actor.pk)
+        User.objects.filter(pk=admin_actor.pk).update(username="pay_svc_admin_renamed")
+        bus_admin = create_business_transaction(
+            user=stale_admin_ref,
+            business_transaction_id="BUS-ACT-ADM",
+            order_id="ORD-ACT-ADM",
+            amount="75.00",
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+        )
+        gw_admin = create_gateway_transaction(
+            user=stale_admin_ref,
+            gateway_transaction_id="GW-ACT-ADM",
+            order_id="ORD-ACT-ADM",
+            amount="75.00",
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+        )
+        self.assertEqual(bus_admin.created_by_id, admin_actor.id)
+        self.assertEqual(gw_admin.created_by_id, admin_actor.id)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="BUSINESS_TRANSACTION_CREATED",
+                entity_id=str(bus_admin.id),
+                user_id=admin_actor.id,
+            ).exists()
+        )
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="GATEWAY_TRANSACTION_CREATED",
+                entity_id=str(gw_admin.id),
+                user_id=admin_actor.id,
+            ).exists()
+        )
+
+        # Active FINANCE succeeds independently for both services using fresh DB attribution
+        finance_actor = User.objects.create_user(
+            username="pay_svc_finance_actor",
+            email="pay_svc_finance_actor@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        stale_finance_ref = User.objects.get(pk=finance_actor.pk)
+        User.objects.filter(pk=finance_actor.pk).update(username="pay_svc_finance_renamed")
+        bus_fin = create_business_transaction(
+            user=stale_finance_ref,
+            business_transaction_id="BUS-ACT-FIN",
+            order_id="ORD-ACT-FIN",
+            amount="85.00",
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+        )
+        gw_fin = create_gateway_transaction(
+            user=stale_finance_ref,
+            gateway_transaction_id="GW-ACT-FIN",
+            order_id="ORD-ACT-FIN",
+            amount="85.00",
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.aware_dt,
+        )
+        self.assertEqual(bus_fin.created_by_id, finance_actor.id)
+        self.assertEqual(gw_fin.created_by_id, finance_actor.id)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="BUSINESS_TRANSACTION_CREATED",
+                entity_id=str(bus_fin.id),
+                user_id=finance_actor.id,
+            ).exists()
+        )
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="GATEWAY_TRANSACTION_CREATED",
+                entity_id=str(gw_fin.id),
+                user_id=finance_actor.id,
+            ).exists()
+        )
 
 
 class PaymentAdminTests(TestCase):

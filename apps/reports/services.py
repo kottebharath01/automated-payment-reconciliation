@@ -21,7 +21,7 @@ from django.db.models import (
     Value,
 )
 from django.db.models.functions import Abs, Coalesce
-from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 
 from apps.exceptions.services import (
     AUDIT_ACTION_REOPENED,
@@ -41,7 +41,11 @@ from apps.payments.models import (
 from apps.reconciliation.models import ReconciliationResult, ReconciliationRun
 from apps.reconciliation.services import _parse_choice_filter, _parse_positive_int_filter
 from apps.users.models import AuditLog, User
-from apps.users.permissions import _has_active_role
+from apps.users.permissions import require_active_user_actor
+
+REPORT_ACTOR_AUTH_MESSAGE = (
+    "Only active ADMIN or FINANCE users are authorized to view reports."
+)
 
 ZERO_AMOUNT = Decimal("0.00")
 PERCENT_HUNDRED = Decimal("100")
@@ -55,17 +59,13 @@ DUPLICATE_IMPORT_FILTER_NOTE = (
 )
 
 
-def _require_report_actor(user) -> None:
-    """Enforce active ADMIN or FINANCE role at the service boundary."""
-    if (
-        user is None
-        or not bool(getattr(user, "is_authenticated", False))
-        or not bool(getattr(user, "is_active", False))
-        or not _has_active_role(user, (User.Role.ADMIN, User.Role.FINANCE))
-    ):
-        raise PermissionDenied(
-            "Only active ADMIN or FINANCE users are authorized to view reports."
-        )
+def _require_report_actor(user) -> User:
+    """Enforce active ADMIN or FINANCE role against fresh DB state at the service boundary."""
+    return require_active_user_actor(
+        user,
+        allowed_roles=(User.Role.ADMIN, User.Role.FINANCE),
+        message=REPORT_ACTOR_AUTH_MESSAGE,
+    )
 
 
 def _parse_single_iso_date(raw_value: Any, *, field_name: str) -> date:

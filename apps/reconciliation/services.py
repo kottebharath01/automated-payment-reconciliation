@@ -35,6 +35,8 @@ from apps.reconciliation.snapshot import (
     set_repeatable_read_isolation,
 )
 from apps.users.audit_services import record_audit_log
+from apps.users.models import User
+from apps.users.permissions import IsAdminOrFinanceRole, require_active_user_actor
 
 logger = logging.getLogger(__name__)
 
@@ -334,20 +336,26 @@ def trigger_reconciliation(
     Execute a full snapshot-consistent reconciliation run under PostgreSQL serialization.
 
     Sequence:
-    1. Validate preconditions & acquire session-level advisory lock outside any transaction.
-    2. Execute Tier 1 (REPEATABLE READ snapshot, scope_hash, duplicate guard, RUNNING run + AuditLog).
-    3. Execute Tier 2 (matching, result persistence, DB counters, COMPLETED + AuditLog) or FAILED fallback.
-    4. Release session-level advisory lock reliably on exit or failure.
+    1. Validate the acting ADMIN or FINANCE user against fresh database state.
+    2. Validate preconditions & acquire session-level advisory lock outside any transaction.
+    3. Execute Tier 1 (REPEATABLE READ snapshot, scope_hash, duplicate guard, RUNNING run + AuditLog).
+    4. Execute Tier 2 (matching, result persistence, DB counters, COMPLETED + AuditLog) or FAILED fallback.
+    5. Release session-level advisory lock reliably on exit or failure.
     """
+    validated_user = require_active_user_actor(
+        user,
+        allowed_roles=(User.Role.ADMIN, User.Role.FINANCE),
+        message=IsAdminOrFinanceRole.message,
+    )
     with reconciliation_advisory_lock():
         run, snapshot = _create_running_run_tier1(
-            user=user,
+            user=validated_user,
             confirm_rerun=bool(confirm_rerun),
         )
         return _execute_reconciliation_tier2(
             run_id=run.id,
             snapshot=snapshot,
-            user=user,
+            user=validated_user,
         )
 
 

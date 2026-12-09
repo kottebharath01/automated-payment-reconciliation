@@ -4,10 +4,13 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 from types import SimpleNamespace
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from django.contrib.auth.models import AnonymousUser
+from django.db import connection
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone as dj_timezone
 from rest_framework import status
@@ -155,15 +158,97 @@ class ReportsAPITests(APITransactionTestCase):
                 self.assertEqual(good_client.get(url).status_code, status.HTTP_200_OK)
 
         # Direct service-layer authorization checks
-        for bad_user in (None, AnonymousUser(), self.inactive_admin, viewer):
-            for svc in (
-                get_reconciliation_summary_report,
-                get_financial_summary_report,
-                get_exception_summary_report,
-                get_import_summary_report,
-            ):
-                with self.assertRaises(PermissionDenied):
-                    svc(user=bad_user)
+        to_deactivate = User.objects.create_user(
+            username="rpt_stale_inactive",
+            email="rpt_stale_inactive@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        stale_inactive = User.objects.get(pk=to_deactivate.pk)
+        User.objects.filter(pk=to_deactivate.pk).update(is_active=False)
+
+        to_delete = User.objects.create_user(
+            username="rpt_deleted_actor",
+            email="rpt_deleted_actor@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        stale_deleted = User.objects.get(pk=to_delete.pk)
+        to_delete.delete()
+
+        unsaved_actor = User(
+            username="rpt_unsaved_actor",
+            email="rpt_unsaved_actor@example.com",
+            role=User.Role.ADMIN,
+            is_active=True,
+        )
+        spoofed_admin = SimpleNamespace(
+            id=self.admin.id,
+            pk=self.admin.pk,
+            username=self.admin.username,
+            is_authenticated=True,
+            is_active=True,
+            role=User.Role.ADMIN,
+        )
+        report_services = (
+            get_reconciliation_summary_report,
+            get_financial_summary_report,
+            get_exception_summary_report,
+            get_import_summary_report,
+        )
+        domain_tables = (
+            "reconciliation_runs",
+            "reconciliation_results",
+            "import_batches",
+            "business_transactions",
+            "gateway_transactions",
+            "bank_settlements",
+            "bank_settlement_items",
+            "audit_logs",
+        )
+
+        # Active ADMIN & FINANCE succeed directly at the service layer
+        for good_user in (self.admin, self.finance):
+            for svc in report_services:
+                payload = svc(user=good_user)
+                self.assertIn("filters", payload)
+
+        # Invalid, inactive, stale, deleted, unsaved, and spoofed actors fail without report queries
+        for bad_user in (
+            None,
+            AnonymousUser(),
+            self.inactive_admin,
+            stale_inactive,
+            stale_deleted,
+            unsaved_actor,
+            viewer,
+            spoofed_admin,
+        ):
+            for svc in report_services:
+                with CaptureQueriesContext(connection) as ctx:
+                    with self.assertRaises(PermissionDenied):
+                        svc(user=bad_user)
+                for q in ctx:
+                    for table in domain_tables:
+                        self.assertNotIn(f'"{table}"', q["sql"])
+
+        # Persisted non-ADMIN/non-FINANCE (e.g., VIEWER) role rejected without executing report queries
+        viewer_db_record = User(
+            pk=self.finance.pk,
+            username="rpt_db_viewer",
+            email="rpt_db_viewer@example.com",
+            role="VIEWER",
+            is_active=True,
+        )
+        with patch("apps.users.permissions.User.objects.filter") as mock_filter:
+            mock_filter.return_value.first.return_value = viewer_db_record
+            for svc in report_services:
+                with CaptureQueriesContext(connection) as ctx:
+                    with self.assertRaises(PermissionDenied):
+                        svc(user=self.finance)
+                for q in ctx:
+                    for table in domain_tables:
+                        self.assertNotIn(f'"{table}"', q["sql"])
 
     def test_reconciliation_summary_formulas_runs_and_rerun_deduplication(self) -> None:
         """
@@ -1340,23 +1425,23 @@ class ReportsAPITests(APITransactionTestCase):
             )
 
         # Query counts stay O(1) across 30+ objects:
-        # reconciliation-summary: TokenAuth(1) + target_run(1) + runs_agg(1) + results_agg(1) = 4 queries
-        with self.assertNumQueries(4):
+        # reconciliation-summary: TokenAuth(1) + ActorAuth(1) + target_run(1) + runs_agg(1) + results_agg(1) = 5 queries
+        with self.assertNumQueries(5):
             r_rec = self.admin_client.get(self.recon_url)
         self.assertEqual(r_rec.status_code, status.HTTP_200_OK)
 
-        # financial-summary: TokenAuth(1) + 4 grouped source aggs + diff_run(1) + 1 combined diff_agg = 7 queries
-        with self.assertNumQueries(7):
+        # financial-summary: TokenAuth(1) + ActorAuth(1) + 4 grouped source aggs + diff_run(1) + 1 combined diff_agg = 8 queries
+        with self.assertNumQueries(8):
             r_fin = self.admin_client.get(self.financial_url)
         self.assertEqual(r_fin.status_code, status.HTTP_200_OK)
 
-        # exception-summary: TokenAuth(1) + target_run(1) + exc_agg(1) + values_list(1) + audit_reopen_count(1) = 5 queries
-        with self.assertNumQueries(5):
+        # exception-summary: TokenAuth(1) + ActorAuth(1) + target_run(1) + exc_agg(1) + values_list(1) + audit_reopen_count(1) = 6 queries
+        with self.assertNumQueries(6):
             r_exc = self.admin_client.get(self.exception_url)
         self.assertEqual(r_exc.status_code, status.HTTP_200_OK)
 
-        # import-summary: TokenAuth(1) + ImportBatch grouped agg(1) + AuditLog dup_agg(1) = 3 queries
-        with self.assertNumQueries(3):
+        # import-summary: TokenAuth(1) + ActorAuth(1) + ImportBatch grouped agg(1) + AuditLog dup_agg(1) = 4 queries
+        with self.assertNumQueries(4):
             r_imp = self.admin_client.get(self.import_url)
         self.assertEqual(r_imp.status_code, status.HTTP_200_OK)
 

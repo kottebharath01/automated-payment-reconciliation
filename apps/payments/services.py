@@ -20,6 +20,8 @@ from apps.payments.validators import (
     validate_transaction_status,
 )
 from apps.users.audit_services import record_audit_log
+from apps.users.models import User
+from apps.users.permissions import IsAdminOrFinanceRole, require_active_user_actor
 
 logger = logging.getLogger(__name__)
 
@@ -266,7 +268,12 @@ def _create_payment_transaction(
     transaction_date: Any,
     import_batch: ImportBatch | None = None,
 ):
-    """Validate inputs, enforce uniqueness (HTTP 409), persist transaction, and log atomically."""
+    """Validate actor, inputs, enforce uniqueness (HTTP 409), persist transaction, and log atomically."""
+    validated_user = require_active_user_actor(
+        user,
+        allowed_roles=(User.Role.ADMIN, User.Role.FINANCE),
+        message=IsAdminOrFinanceRole.message,
+    )
     cleaned_fields = validate_payment_transaction_fields(
         txn_id_field=txn_id_field,
         txn_id_value=txn_id_value,
@@ -293,7 +300,7 @@ def _create_payment_transaction(
     if model_class.objects.filter(order_id=cleaned_order_id).exists():
         reason = f"Duplicate order_id '{cleaned_order_id}'."
         _log_duplicate_rejection(
-            user=user,
+            user=validated_user,
             action=duplicate_action,
             entity_type=entity_type,
             order_id=cleaned_order_id,
@@ -308,7 +315,7 @@ def _create_payment_transaction(
     if model_class.objects.filter(**{txn_id_field: cleaned_txn_id}).exists():
         reason = f"Duplicate {txn_id_field} '{cleaned_txn_id}'."
         _log_duplicate_rejection(
-            user=user,
+            user=validated_user,
             action=duplicate_action,
             entity_type=entity_type,
             order_id=cleaned_order_id,
@@ -330,7 +337,7 @@ def _create_payment_transaction(
                 created_action=created_action,
                 entity_type=entity_type,
                 entity_label=entity_label,
-                user=user,
+                user=validated_user,
                 cleaned_fields=cleaned_fields,
                 import_batch=import_batch,
                 allow_processing_batch=False,
@@ -342,7 +349,7 @@ def _create_payment_transaction(
         ):
             raise
         _log_duplicate_rejection(
-            user=user,
+            user=validated_user,
             action=duplicate_action,
             entity_type=entity_type,
             order_id=cleaned_order_id,
@@ -367,7 +374,7 @@ def _create_payment_transaction(
         cleaned_currency,
         f"{txn.amount:.2f}",
         cleaned_status,
-        getattr(user, "username", "system"),
+        validated_user.username,
     )
     return txn
 
