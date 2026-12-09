@@ -35,6 +35,7 @@ from apps.imports.recovery_services import (
     recover_stale_processing_batch,
 )
 from apps.imports.serializers import (
+    BankSettlementCsvUploadSerializer,
     BusinessTransactionCsvUploadSerializer,
     GatewayTransactionCsvUploadSerializer,
 )
@@ -799,6 +800,14 @@ class BankSettlementCsvImportTests(APITestCase):
         )
         self.admin_token = Token.objects.create(user=self.admin)
         self.fin_token = Token.objects.create(user=self.finance)
+        self.inactive_user = User.objects.create_user(
+            username="bank_inactive",
+            email="bank_inactive@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+            is_active=False,
+        )
+        self.inactive_token = Token.objects.create(user=self.inactive_user)
         self.upload_url = reverse("import-bank-settlements")
         self.aware_dt = datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc)
 
@@ -821,11 +830,20 @@ class BankSettlementCsvImportTests(APITestCase):
             created_by=self.finance,
         )
 
-    def _upload_csv(self, csv_text: str, filename: str = "settlement.csv", token: Token | None = None):
+    def _upload_csv(
+        self,
+        csv_text: str,
+        filename: str = "settlement.csv",
+        token: Token | None = None,
+        extra_data: dict | None = None,
+    ):
         if token is not None:
             self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
         uploaded = SimpleUploadedFile(filename, csv_text.encode("utf-8"), content_type="text/csv")
-        return self.client.post(self.upload_url, data={"file": uploaded}, format="multipart")
+        payload: dict = {"file": uploaded}
+        if extra_data:
+            payload.update(extra_data)
+        return self.client.post(self.upload_url, data=payload, format="multipart")
 
     def test_valid_multi_item_cross_currency_and_discrepancies_allowed(self) -> None:
         """Accepts multi-item settlement, 10.500, negative adjustment/net, cross-currency, sum mismatch."""
@@ -1035,6 +1053,107 @@ class BankSettlementCsvImportTests(APITestCase):
                 self._upload_csv(csv_body, "bank_start_audit_fail.csv", token=self.fin_token)
 
         self.assertFalse(ImportBatch.objects.filter(file_name="bank_start_audit_fail.csv").exists())
+
+    def test_upload_serializer_and_multipart_security_validation(self) -> None:
+        """BankSettlementCsvUploadSerializer validates multipart requests before importer runs."""
+        ok_file = SimpleUploadedFile("bank_ok.csv", b"a,b\n1,2\n", content_type="text/csv")
+        empty_file = SimpleUploadedFile("bank_empty.csv", b"", content_type="text/csv")
+
+        for bad_data, expected_key in (
+            ({}, "file"),
+            ({"file": None}, "file"),
+            ({"file": "not-an-uploaded-file"}, "file"),
+            ({"file": empty_file}, "file"),
+            ({"file": ok_file, "created_by": "1"}, "non_field_errors"),
+        ):
+            ser = BankSettlementCsvUploadSerializer(data=bad_data)
+            self.assertFalse(ser.is_valid())
+            self.assertIn(expected_key, ser.errors)
+
+        valid_ser = BankSettlementCsvUploadSerializer(data={"file": ok_file})
+        self.assertTrue(valid_ser.is_valid(), valid_ser.errors)
+        self.assertIs(valid_ser.validated_data["file"], ok_file)
+
+        valid_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                "STL-AUTH-1,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-BNK-1,100.00",
+            ]
+        )
+
+        # Unauthenticated -> 401; inactive token -> 401; unauthorized role -> 403
+        self.client.credentials()
+        self.assertEqual(self._upload_csv(valid_csv).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(
+            self._upload_csv(valid_csv, token=self.inactive_token).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        viewer = SimpleNamespace(
+            pk=999999,
+            username="bank_csv_viewer",
+            is_authenticated=True,
+            is_active=True,
+            role="VIEWER",
+        )
+        self.client.force_authenticate(user=viewer)
+        self.assertEqual(self._upload_csv(valid_csv).status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(user=None)
+
+        # Endpoint rejects missing, invalid non-file, empty, and extra fields before service call
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        with patch("apps.imports.views.import_bank_settlements_csv") as mock_importer:
+            for bad_payload in (
+                {},
+                {"file": "not-an-uploaded-file"},
+                {"file": SimpleUploadedFile("bank_empty_api.csv", b"", content_type="text/csv")},
+                {
+                    "file": SimpleUploadedFile("bank_extra_created_by.csv", valid_csv.encode("utf-8"), content_type="text/csv"),
+                    "created_by": str(self.admin.id),
+                },
+                {
+                    "file": SimpleUploadedFile("bank_extra_batch.csv", valid_csv.encode("utf-8"), content_type="text/csv"),
+                    "import_batch": "999",
+                },
+                {
+                    "file": SimpleUploadedFile("bank_extra_batch_id.csv", valid_csv.encode("utf-8"), content_type="text/csv"),
+                    "import_batch_id": "999",
+                },
+                {
+                    "file": SimpleUploadedFile("bank_extra_id.csv", valid_csv.encode("utf-8"), content_type="text/csv"),
+                    "id": "12345",
+                },
+                {
+                    "file": SimpleUploadedFile("bank_extra_unknown.csv", valid_csv.encode("utf-8"), content_type="text/csv"),
+                    "unknown_flag": "true",
+                },
+            ):
+                res = self.client.post(self.upload_url, data=bad_payload, format="multipart")
+                self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+            mock_importer.assert_not_called()
+
+        self.assertEqual(ImportBatch.objects.count(), 0)
+        self.assertEqual(BankSettlement.objects.count(), 0)
+        self.assertEqual(BankSettlementItem.objects.count(), 0)
+        self.assertEqual(
+            AuditLog.objects.filter(
+                action__in=(
+                    "IMPORT_STARTED",
+                    "IMPORT_COMPLETED",
+                    "IMPORT_FAILED",
+                    "IMPORT_DUPLICATE_REJECTED",
+                    "BANK_SETTLEMENT_CREATED",
+                    "BANK_SETTLEMENT_IMPORTED",
+                )
+            ).count(),
+            0,
+        )
+
+        # Valid ADMIN upload continues to succeed cleanly through serializer + view
+        admin_res = self._upload_csv(valid_csv, filename="bank_admin_valid.csv", token=self.admin_token)
+        self.assertEqual(admin_res.status_code, status.HTTP_201_CREATED, admin_res.data)
+        self.assertEqual(admin_res.data["settlements_created"], 1)
+        self.assertEqual(BankSettlement.objects.count(), 1)
+        self.assertEqual(BankSettlementItem.objects.count(), 1)
 
 
 class BankSettlementConcurrencyAndRecoveryTests(TransactionTestCase):

@@ -11,6 +11,7 @@ from rest_framework.views import APIView
 from apps.imports.models import ImportBatch
 from apps.imports.recovery_services import recover_stale_processing_batch
 from apps.imports.serializers import (
+    BankSettlementCsvUploadSerializer,
     BankSettlementUploadResultSerializer,
     BusinessTransactionCsvUploadSerializer,
     BusinessTransactionUploadResultSerializer,
@@ -85,29 +86,22 @@ class BankSettlementUploadView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request: Request) -> Response:
-        summary = import_bank_settlements_csv(
-            user=request.user,
-            uploaded_file=request.FILES.get("file"),
-        )
-        http_status = (
-            status.HTTP_400_BAD_REQUEST
-            if summary["import_status"] == ImportBatch.ImportStatus.FAILED
-            else status.HTTP_201_CREATED
-        )
-        return Response(
-            BankSettlementUploadResultSerializer(summary).data,
-            status=http_status,
+        return _handle_csv_upload(
+            request=request,
+            upload_serializer_class=BankSettlementCsvUploadSerializer,
+            result_serializer_class=BankSettlementUploadResultSerializer,
+            importer_func=import_bank_settlements_csv,
         )
 
 
-def _handle_transaction_csv_upload(
+def _handle_csv_upload(
     *,
     request: Request,
     upload_serializer_class,
     result_serializer_class,
     importer_func,
 ) -> Response:
-    """Validate multipart transaction CSV upload and map batch result to API response."""
+    """Validate multipart CSV upload and map batch result to API response."""
     upload_serializer = upload_serializer_class(data=request.data)
     upload_serializer.is_valid(raise_exception=True)
     summary = importer_func(
@@ -132,7 +126,7 @@ class BusinessTransactionUploadView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request: Request) -> Response:
-        return _handle_transaction_csv_upload(
+        return _handle_csv_upload(
             request=request,
             upload_serializer_class=BusinessTransactionCsvUploadSerializer,
             result_serializer_class=BusinessTransactionUploadResultSerializer,
@@ -147,7 +141,7 @@ class GatewayTransactionUploadView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request: Request) -> Response:
-        return _handle_transaction_csv_upload(
+        return _handle_csv_upload(
             request=request,
             upload_serializer_class=GatewayTransactionCsvUploadSerializer,
             result_serializer_class=GatewayTransactionUploadResultSerializer,

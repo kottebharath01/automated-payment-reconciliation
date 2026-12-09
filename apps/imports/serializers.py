@@ -81,6 +81,10 @@ class PaymentTransactionCsvUploadSerializer(serializers.Serializer):
         return attrs
 
 
+class BankSettlementCsvUploadSerializer(PaymentTransactionCsvUploadSerializer):
+    """Upload serializer for Bank Settlement CSV uploads."""
+
+
 class PaymentTransactionUploadResultSerializer(ImportBatchResultSummarySerializer):
     """Read-only response serializer for payment transaction CSV uploads."""
 
