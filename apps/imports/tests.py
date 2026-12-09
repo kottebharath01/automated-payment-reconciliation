@@ -2802,7 +2802,10 @@ class BusinessTransactionCsvImportTests(APITestCase):
         )
 
     def test_duplicate_lookup_query_count_remains_o1_across_batch_sizes(self) -> None:
-        """Duplicate prechecks execute in bounded bulk IN queries rather than N per-row EXISTS queries."""
+        """
+        Total SELECT query counts stay constant within the preload chunk size: zero per-row FK
+        or CheckConstraint SELECTs, exactly 2 bulk IN queries, and exact chunk boundaries.
+        """
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
 
         small_rows = [
@@ -2816,31 +2819,113 @@ class BusinessTransactionCsvImportTests(APITestCase):
             self.CSV_HEADER,
             *[
                 f"BUS-Q-L-{i},ORD-Q-L-{i},10.00,INR,SUCCESS,2026-12-01T10:30:00Z"
-                for i in range(20)
+                for i in range(25)
             ],
         ]
 
-        with CaptureQueriesContext(connection) as small_ctx:
-            small_res = self._upload_csv("\n".join(small_rows), filename="small_q.csv")
-        self.assertEqual(small_res.status_code, status.HTTP_201_CREATED)
+        def _measure_bus_upload(csv_text: str, fname: str) -> tuple[int, dict[str, int]]:
+            with CaptureQueriesContext(connection) as ctx:
+                res = self._upload_csv(csv_text, filename=fname)
+            self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+            selects = [q["sql"] for q in ctx if q["sql"].lstrip().startswith("SELECT")]
+            select_tables: dict[str, int] = {}
+            for sql in selects:
+                if 'FROM "' in sql:
+                    tbl = sql.split('FROM "', 1)[1].split('"', 1)[0]
+                elif 'COALESCE(' in sql or '1 AS "_check"' in sql:
+                    tbl = "<check_constraint>"
+                else:
+                    tbl = "<other>"
+                select_tables[tbl] = select_tables.get(tbl, 0) + 1
+            return len(selects), select_tables
 
-        with CaptureQueriesContext(connection) as large_ctx:
-            large_res = self._upload_csv("\n".join(large_rows), filename="large_q.csv")
-        self.assertEqual(large_res.status_code, status.HTTP_201_CREATED)
+        small_select_count, small_tables = _measure_bus_upload("\n".join(small_rows), "small_q.csv")
+        large_select_count, large_tables = _measure_bus_upload("\n".join(large_rows), "large_q.csv")
 
-        small_select_bus = [
-            q["sql"]
-            for q in small_ctx
-            if "SELECT" in q["sql"] and '"business_transactions"' in q["sql"]
+        for tbls in (small_tables, large_tables):
+            self.assertEqual(tbls.get("business_transactions"), 2)
+            self.assertEqual(tbls.get("<check_constraint>", 0), 0)
+            self.assertEqual(tbls.get("import_batches", 0), 2)
+        self.assertEqual(small_tables.get("users"), large_tables.get("users"))
+        self.assertEqual(small_select_count, large_select_count)
+
+        # Chunk boundary verification (_DUPLICATE_LOOKUP_CHUNK_SIZE=2 over 5 distinct rows -> 3+3=6 IN queries)
+        chunk_rows = [
+            self.CSV_HEADER,
+            *[
+                f"BUS-CHK-{i},ORD-CHK-{i},10.00,INR,SUCCESS,2026-12-01T10:30:00Z"
+                for i in range(5)
+            ],
         ]
-        large_select_bus = [
+        with patch("apps.payments.transaction_import_services._DUPLICATE_LOOKUP_CHUNK_SIZE", 2):
+            with CaptureQueriesContext(connection) as chunk_ctx:
+                chunk_res = self._upload_csv("\n".join(chunk_rows), filename="bus_chunk2.csv")
+        self.assertEqual(chunk_res.status_code, status.HTTP_201_CREATED)
+        bus_chunk_selects = [
             q["sql"]
-            for q in large_ctx
-            if "SELECT" in q["sql"] and '"business_transactions"' in q["sql"]
+            for q in chunk_ctx
+            if q["sql"].lstrip().startswith("SELECT") and 'FROM "business_transactions"' in q["sql"]
         ]
-        # Exactly 2 bulk IN queries (order_id + business_transaction_id), independent of row count
-        self.assertEqual(len(small_select_bus), 2)
-        self.assertEqual(len(large_select_bus), 2)
+        self.assertEqual(len(bus_chunk_selects), 6)
+
+    def test_oversized_identifiers_excluded_from_preload_and_rejected_at_row_level(self) -> None:
+        """
+        Identifiers >100 chars are excluded from preload IN queries while preserving partial valid
+        siblings; when all IDs are oversized, zero transaction-table preload SELECTs execute.
+        """
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        long_txn_id = "B" * 101
+        long_order_id = "O" * 101
+
+        mixed_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                "BUS-OVR-OK1,ORD-OVR-OK1,10.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                f"{long_txn_id},ORD-OVR-BADTXN,20.00,INR,SUCCESS,2026-12-01T10:31:00Z",
+                f"BUS-OVR-BADORD,{long_order_id},30.00,USD,SUCCESS,2026-12-01T10:32:00Z",
+                "BUS-OVR-OK2,ORD-OVR-OK2,40.00,USD,PENDING,2026-12-01T10:33:00Z",
+            ]
+        )
+        with CaptureQueriesContext(connection) as mixed_ctx:
+            mixed_res = self._upload_csv(mixed_csv, filename="bus_oversized_mixed.csv")
+
+        self.assertEqual(mixed_res.status_code, status.HTTP_201_CREATED, mixed_res.data)
+        self.assertEqual(mixed_res.data["successful_records"], 2)
+        self.assertEqual(mixed_res.data["failed_records"], 2)
+        self.assertTrue(any("must not exceed 100 characters." in e["error"] for e in mixed_res.data["errors"]))
+        self.assertTrue(BusinessTransaction.objects.filter(order_id="ORD-OVR-OK1").exists())
+        self.assertTrue(BusinessTransaction.objects.filter(order_id="ORD-OVR-OK2").exists())
+
+        mixed_preload_sql = [
+            q["sql"]
+            for q in mixed_ctx
+            if q["sql"].lstrip().startswith("SELECT") and 'FROM "business_transactions"' in q["sql"]
+        ]
+        self.assertEqual(len(mixed_preload_sql), 2)
+        for sql in mixed_preload_sql:
+            self.assertNotIn(long_txn_id, sql)
+            self.assertNotIn(long_order_id, sql)
+
+        # When all candidate IDs are oversized, zero transaction-table preload SELECTs execute
+        all_oversized_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                f"{long_txn_id},{long_order_id},10.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                f"{'X' * 105},{'Y' * 105},20.00,USD,FAILED,2026-12-01T10:31:00Z",
+            ]
+        )
+        with CaptureQueriesContext(connection) as empty_ctx:
+            all_bad_res = self._upload_csv(all_oversized_csv, filename="bus_all_oversized.csv")
+
+        self.assertEqual(all_bad_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(all_bad_res.data["failed_records"], 2)
+        self.assertTrue(all("must not exceed 100 characters." in e["error"] for e in all_bad_res.data["errors"]))
+        bus_preload_on_all_bad = [
+            q["sql"]
+            for q in empty_ctx
+            if q["sql"].lstrip().startswith("SELECT") and 'FROM "business_transactions"' in q["sql"]
+        ]
+        self.assertEqual(len(bus_preload_on_all_bad), 0)
 
 
 class BusinessTransactionCsvConcurrencyAndRecoveryTests(APITransactionTestCase):
@@ -3467,7 +3552,10 @@ class GatewayTransactionCsvImportTests(APITestCase):
         )
 
     def test_duplicate_lookup_query_count_remains_o1_across_batch_sizes(self) -> None:
-        """Duplicate prechecks execute in bounded bulk IN queries rather than N per-row EXISTS queries."""
+        """
+        Total SELECT query counts stay constant within the preload chunk size: zero per-row FK
+        or CheckConstraint SELECTs, exactly 2 bulk IN queries, and exact chunk boundaries.
+        """
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
 
         small_rows = [
@@ -3481,30 +3569,113 @@ class GatewayTransactionCsvImportTests(APITestCase):
             self.CSV_HEADER,
             *[
                 f"GW-Q-L-{i},ORD-GW-Q-L-{i},10.00,INR,SUCCESS,2026-12-01T10:30:00Z"
-                for i in range(20)
+                for i in range(25)
             ],
         ]
 
-        with CaptureQueriesContext(connection) as small_ctx:
-            small_res = self._upload_csv("\n".join(small_rows), filename="gw_small_q.csv")
-        self.assertEqual(small_res.status_code, status.HTTP_201_CREATED)
+        def _measure_gw_upload(csv_text: str, fname: str) -> tuple[int, dict[str, int]]:
+            with CaptureQueriesContext(connection) as ctx:
+                res = self._upload_csv(csv_text, filename=fname)
+            self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+            selects = [q["sql"] for q in ctx if q["sql"].lstrip().startswith("SELECT")]
+            select_tables: dict[str, int] = {}
+            for sql in selects:
+                if 'FROM "' in sql:
+                    tbl = sql.split('FROM "', 1)[1].split('"', 1)[0]
+                elif 'COALESCE(' in sql or '1 AS "_check"' in sql:
+                    tbl = "<check_constraint>"
+                else:
+                    tbl = "<other>"
+                select_tables[tbl] = select_tables.get(tbl, 0) + 1
+            return len(selects), select_tables
 
-        with CaptureQueriesContext(connection) as large_ctx:
-            large_res = self._upload_csv("\n".join(large_rows), filename="gw_large_q.csv")
-        self.assertEqual(large_res.status_code, status.HTTP_201_CREATED)
+        small_select_count, small_tables = _measure_gw_upload("\n".join(small_rows), "gw_small_q.csv")
+        large_select_count, large_tables = _measure_gw_upload("\n".join(large_rows), "gw_large_q.csv")
 
-        small_select_gw = [
-            q["sql"]
-            for q in small_ctx
-            if "SELECT" in q["sql"] and '"gateway_transactions"' in q["sql"]
+        for tbls in (small_tables, large_tables):
+            self.assertEqual(tbls.get("gateway_transactions"), 2)
+            self.assertEqual(tbls.get("<check_constraint>", 0), 0)
+            self.assertEqual(tbls.get("import_batches", 0), 2)
+        self.assertEqual(small_tables.get("users"), large_tables.get("users"))
+        self.assertEqual(small_select_count, large_select_count)
+
+        # Chunk boundary verification (_DUPLICATE_LOOKUP_CHUNK_SIZE=2 over 5 distinct rows -> 3+3=6 IN queries)
+        chunk_rows = [
+            self.CSV_HEADER,
+            *[
+                f"GW-CHK-{i},ORD-GW-CHK-{i},10.00,INR,SUCCESS,2026-12-01T10:30:00Z"
+                for i in range(5)
+            ],
         ]
-        large_select_gw = [
+        with patch("apps.payments.transaction_import_services._DUPLICATE_LOOKUP_CHUNK_SIZE", 2):
+            with CaptureQueriesContext(connection) as chunk_ctx:
+                chunk_res = self._upload_csv("\n".join(chunk_rows), filename="gw_chunk2.csv")
+        self.assertEqual(chunk_res.status_code, status.HTTP_201_CREATED)
+        gw_chunk_selects = [
             q["sql"]
-            for q in large_ctx
-            if "SELECT" in q["sql"] and '"gateway_transactions"' in q["sql"]
+            for q in chunk_ctx
+            if q["sql"].lstrip().startswith("SELECT") and 'FROM "gateway_transactions"' in q["sql"]
         ]
-        self.assertEqual(len(small_select_gw), 2)
-        self.assertEqual(len(large_select_gw), 2)
+        self.assertEqual(len(gw_chunk_selects), 6)
+
+    def test_oversized_identifiers_excluded_from_preload_and_rejected_at_row_level(self) -> None:
+        """
+        Identifiers >100 chars are excluded from preload IN queries while preserving partial valid
+        siblings; when all IDs are oversized, zero transaction-table preload SELECTs execute.
+        """
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.fin_token.key}")
+        long_txn_id = "G" * 101
+        long_order_id = "O" * 101
+
+        mixed_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                "GW-OVR-OK1,ORD-GW-OVR-OK1,10.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                f"{long_txn_id},ORD-GW-OVR-BADTXN,20.00,INR,SUCCESS,2026-12-01T10:31:00Z",
+                f"GW-OVR-BADORD,{long_order_id},30.00,USD,SUCCESS,2026-12-01T10:32:00Z",
+                "GW-OVR-OK2,ORD-GW-OVR-OK2,40.00,USD,PENDING,2026-12-01T10:33:00Z",
+            ]
+        )
+        with CaptureQueriesContext(connection) as mixed_ctx:
+            mixed_res = self._upload_csv(mixed_csv, filename="gw_oversized_mixed.csv")
+
+        self.assertEqual(mixed_res.status_code, status.HTTP_201_CREATED, mixed_res.data)
+        self.assertEqual(mixed_res.data["successful_records"], 2)
+        self.assertEqual(mixed_res.data["failed_records"], 2)
+        self.assertTrue(any("must not exceed 100 characters." in e["error"] for e in mixed_res.data["errors"]))
+        self.assertTrue(GatewayTransaction.objects.filter(order_id="ORD-GW-OVR-OK1").exists())
+        self.assertTrue(GatewayTransaction.objects.filter(order_id="ORD-GW-OVR-OK2").exists())
+
+        mixed_preload_sql = [
+            q["sql"]
+            for q in mixed_ctx
+            if q["sql"].lstrip().startswith("SELECT") and 'FROM "gateway_transactions"' in q["sql"]
+        ]
+        self.assertEqual(len(mixed_preload_sql), 2)
+        for sql in mixed_preload_sql:
+            self.assertNotIn(long_txn_id, sql)
+            self.assertNotIn(long_order_id, sql)
+
+        # When all candidate IDs are oversized, zero transaction-table preload SELECTs execute
+        all_oversized_csv = "\n".join(
+            [
+                self.CSV_HEADER,
+                f"{long_txn_id},{long_order_id},10.00,INR,SUCCESS,2026-12-01T10:30:00Z",
+                f"{'W' * 105},{'Z' * 105},20.00,USD,FAILED,2026-12-01T10:31:00Z",
+            ]
+        )
+        with CaptureQueriesContext(connection) as empty_ctx:
+            all_bad_res = self._upload_csv(all_oversized_csv, filename="gw_all_oversized.csv")
+
+        self.assertEqual(all_bad_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(all_bad_res.data["failed_records"], 2)
+        self.assertTrue(all("must not exceed 100 characters." in e["error"] for e in all_bad_res.data["errors"]))
+        gw_preload_on_all_bad = [
+            q["sql"]
+            for q in empty_ctx
+            if q["sql"].lstrip().startswith("SELECT") and 'FROM "gateway_transactions"' in q["sql"]
+        ]
+        self.assertEqual(len(gw_preload_on_all_bad), 0)
 
 
 class GatewayTransactionCsvConcurrencyAndRecoveryTests(APITransactionTestCase):

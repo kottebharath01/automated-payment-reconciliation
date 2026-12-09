@@ -265,12 +265,30 @@ class BasePaymentTransaction(ImmutableSourceModelMixin, models.Model):
 
     def full_clean_for_processing_batch(self) -> None:
         """
-        Enforce all field checks, BasePaymentTransaction.clean() domain invariants, and DB
-        constraints while intentionally deferring COMPLETED-batch eligibility during CSV import.
+        Enforce all field, required-batch, and BasePaymentTransaction.clean() domain
+        invariants without redundant DB lookups while deferring COMPLETED-batch
+        eligibility during active CSV import.
+
+        Excludes FK existence queries (`import_batch`, `created_by`) and Django's SQL
+        `CheckConstraint.validate()` queries (`validate_constraints()`); all DB CHECK,
+        UNIQUE, and FK constraints remain enforced by PostgreSQL on `save()`.
         """
-        self.clean_fields()
-        self._validate_domain_invariants(allow_processing_batch=True)
-        self.validate_constraints()
+        errors: dict[str, list[str]] = {}
+        try:
+            self.clean_fields(exclude={"import_batch", "created_by"})
+        except DjangoValidationError as exc:
+            errors.update(exc.message_dict)
+
+        if self.import_batch_id is None:
+            errors["import_batch"] = ["An active PROCESSING ImportBatch is required."]
+
+        try:
+            self._validate_domain_invariants(allow_processing_batch=True)
+        except DjangoValidationError as exc:
+            errors.update(exc.message_dict)
+
+        if errors:
+            raise DjangoValidationError(errors)
 
 
 class BusinessTransaction(BasePaymentTransaction):

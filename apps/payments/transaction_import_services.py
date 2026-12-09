@@ -27,6 +27,7 @@ from apps.payments.services import (
     validate_payment_transaction_fields,
 )
 from apps.payments.settlement_services import StaleImportAbortedError
+from apps.payments.validators import MAX_IDENTIFIER_LENGTH
 from apps.users.audit_services import record_audit_log
 from apps.users.models import User
 from apps.users.permissions import IsAdminOrFinanceRole, require_active_user_actor
@@ -234,9 +235,9 @@ def import_payment_transactions_csv(
             continue
         raw_order = (raw_row.get("order_id") or "").strip()
         raw_txn = (raw_row.get(txn_id_field) or "").strip()
-        if raw_order:
+        if raw_order and len(raw_order) <= MAX_IDENTIFIER_LENGTH:
             candidate_order_ids.add(raw_order)
-        if raw_txn:
+        if raw_txn and len(raw_txn) <= MAX_IDENTIFIER_LENGTH:
             candidate_txn_ids.add(raw_txn)
 
     row_errors: list[dict[str, Any]] = []
