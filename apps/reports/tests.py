@@ -1435,6 +1435,14 @@ class ReportsAPITests(APITransactionTestCase):
             r_fin = self.admin_client.get(self.financial_url)
         self.assertEqual(r_fin.status_code, status.HTTP_200_OK)
 
+        # Date-filtered financial-summary also runs in exactly 8 queries
+        with self.assertNumQueries(8):
+            r_fin_dated = self.admin_client.get(
+                self.financial_url,
+                {"date_from": "2026-11-29", "date_to": "2026-11-29"},
+            )
+        self.assertEqual(r_fin_dated.status_code, status.HTTP_200_OK)
+
         # exception-summary: TokenAuth(1) + ActorAuth(1) + target_run(1) + exc_agg(1) + values_list(1) + audit_reopen_count(1) = 6 queries
         with self.assertNumQueries(6):
             r_exc = self.admin_client.get(self.exception_url)
@@ -1563,3 +1571,507 @@ class ReportsAPITests(APITransactionTestCase):
         res_all = self.admin_client.get(self.exception_url)
         self.assertEqual(res_all.status_code, status.HTTP_200_OK)
         self.assertEqual(res_all.data["totals"]["audit_reopen_events_count"], 6)
+
+    @override_settings(TIME_ZONE="Asia/Kolkata")
+    def test_financial_summary_date_filtering_across_differences_and_runs(self) -> None:
+        """
+        Verify F-05 date filtering across source_totals and reconciliation_differences:
+        Coalesce(bus_date, gw_date), SETTLEMENT_GROSS settlement_date, Asia/Kolkata bounds,
+        single-ended ranges, empty ranges preserving latest run metadata, explicit/non-COMPLETED
+        runs, combined currency/import_batch filters, and 8-query O(1) execution.
+        """
+        nov10_mid = datetime(2026, 11, 10, 12, 0, 0, tzinfo=KOLKATA_TZ)
+        nov10_end = datetime(2026, 11, 10, 23, 59, 59, tzinfo=KOLKATA_TZ)
+        nov11_start = datetime(2026, 11, 11, 0, 0, 0, tzinfo=KOLKATA_TZ)
+        nov11_after = datetime(2026, 11, 11, 0, 15, 0, tzinfo=KOLKATA_TZ)
+
+        bus_b1 = self._create_batch(source_type=ImportBatch.SourceType.BUSINESS, suffix="f05-b1")
+        bus_b2 = self._create_batch(source_type=ImportBatch.SourceType.BUSINESS, suffix="f05-b2")
+        gw_batch = self._create_batch(source_type=ImportBatch.SourceType.GATEWAY, suffix="f05-gw")
+        bank_batch = self._create_batch(source_type=ImportBatch.SourceType.BANK, suffix="f05-bank")
+
+        # 1. Nov 10 end-boundary (23:59:59 IST) INR txn in bus_b1: Stage 1 +10.00, Stage 2 order +5.00
+        bus_n10 = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-F05-N10",
+            order_id="ORD-F05-N10",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=nov10_end,
+            import_batch=bus_b1,
+            created_by=self.finance,
+        )
+        gw_n10 = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-F05-N10",
+            order_id="ORD-F05-N10",
+            amount=Decimal("90.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=nov10_end,
+            import_batch=gw_batch,
+            created_by=self.finance,
+        )
+
+        # 2. Cross-day order: Business on Nov 10 (23:59:59 IST), Gateway on Nov 11 (00:15:00 IST) -> Nov 10 only!
+        bus_cross = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-F05-XDAY",
+            order_id="ORD-F05-XDAY",
+            amount=Decimal("200.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=nov10_end,
+            import_batch=bus_b2,
+            created_by=self.finance,
+        )
+        gw_cross = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-F05-XDAY",
+            order_id="ORD-F05-XDAY",
+            amount=Decimal("180.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=nov11_after,
+            import_batch=gw_batch,
+            created_by=self.finance,
+        )
+
+        # 3. MISSING_IN_BUSINESS fallback to GatewayTransaction.transaction_date on Nov 10 (USD)
+        gw_n10_usd = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-F05-USD10",
+            order_id="ORD-F05-USD10",
+            amount=Decimal("40.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=nov10_mid,
+            import_batch=gw_batch,
+            created_by=self.finance,
+        )
+
+        # 4. Nov 11 start-boundary (00:00:00 IST) INR txn: Stage 1 -30.00, Stage 2 order -7.00
+        bus_n11 = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-F05-N11",
+            order_id="ORD-F05-N11",
+            amount=Decimal("120.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=nov11_start,
+            import_batch=bus_b1,
+            created_by=self.finance,
+        )
+        gw_n11 = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-F05-N11",
+            order_id="ORD-F05-N11",
+            amount=Decimal("150.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=nov11_start,
+            import_batch=gw_batch,
+            created_by=self.finance,
+        )
+
+        stl_n10 = BankSettlement.objects.create(
+            settlement_reference="STL-F05-N10",
+            settlement_date=date(2026, 11, 10),
+            currency="INR",
+            gross_amount=Decimal("85.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("85.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+        stl_n10_usd = BankSettlement.objects.create(
+            settlement_reference="STL-F05-USD10",
+            settlement_date=date(2026, 11, 10),
+            currency="USD",
+            gross_amount=Decimal("45.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("45.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+        stl_n11 = BankSettlement.objects.create(
+            settlement_reference="STL-F05-N11",
+            settlement_date=date(2026, 11, 11),
+            currency="INR",
+            gross_amount=Decimal("100.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("100.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+
+        # Older historical COMPLETED run (completed on Nov 10; later run completed on Dec 5 outside Nov 10-11)
+        old_run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.COMPLETED,
+            scope_hash=hashlib.sha256(b"f05-old-run").hexdigest(),
+            snapshot_scope={
+                "business_transaction_ids": [bus_n10.id],
+                "gateway_transaction_ids": [gw_n10.id],
+                "bank_settlement_ids": [stl_n10.id],
+                "bank_settlement_item_ids": [],
+            },
+            total_records=2,
+            matched_count=0,
+            mismatched_count=2,
+            triggered_by=self.admin,
+            completed_at=datetime(2026, 11, 10, 23, 59, 0, tzinfo=KOLKATA_TZ),
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=old_run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-F05-N10",
+            business_transaction=bus_n10,
+            gateway_transaction=gw_n10,
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            comparison_stage=ReconciliationResult.ComparisonStage.PAYMENT,
+            business_amount=Decimal("100.00"),
+            business_currency="INR",
+            gateway_amount=Decimal("90.00"),
+            gateway_currency="INR",
+            settlement_item_amount=Decimal("90.00"),
+            settlement_currency="INR",
+            stage1_amount_difference=Decimal("99.00"),
+            stage2_amount_difference=Decimal("0.00"),
+            amount_difference=Decimal("99.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=old_run,
+            record_type=ReconciliationResult.RecordType.SETTLEMENT_GROSS,
+            bank_settlement=stl_n10,
+            payment_match_status=None,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_AMOUNT_MISMATCH,
+            comparison_stage=ReconciliationResult.ComparisonStage.SETTLEMENT,
+            settlement_currency="INR",
+            stage2_amount_difference=Decimal("12.00"),
+            amount_difference=Decimal("12.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+
+        # Latest global COMPLETED run completed on Dec 5 (different month from Nov 10-11 transactions)
+        latest_run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.COMPLETED,
+            scope_hash=hashlib.sha256(b"f05-latest-run").hexdigest(),
+            snapshot_scope={
+                "business_transaction_ids": [bus_n10.id, bus_cross.id, bus_n11.id],
+                "gateway_transaction_ids": [gw_n10.id, gw_cross.id, gw_n10_usd.id, gw_n11.id],
+                "bank_settlement_ids": [stl_n10.id, stl_n10_usd.id, stl_n11.id],
+                "bank_settlement_item_ids": [],
+            },
+            total_records=7,
+            matched_count=0,
+            mismatched_count=7,
+            triggered_by=self.admin,
+            completed_at=datetime(2026, 12, 5, 10, 0, tzinfo=KOLKATA_TZ),
+        )
+        ReconciliationRun.objects.filter(pk=latest_run.id).update(
+            started_at=datetime(2026, 12, 5, 9, 59, tzinfo=KOLKATA_TZ)
+        )
+
+        # Latest run rows:
+        # Nov 10 INR ORDER_TRANSACTION #1 (bus_b1): Stage 1 +10.00, Stage 2 +5.00
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-F05-N10",
+            business_transaction=bus_n10,
+            gateway_transaction=gw_n10,
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_AMOUNT_MISMATCH,
+            comparison_stage=ReconciliationResult.ComparisonStage.PAYMENT,
+            business_amount=Decimal("100.00"),
+            business_currency="INR",
+            gateway_amount=Decimal("90.00"),
+            gateway_currency="INR",
+            settlement_item_amount=Decimal("85.00"),
+            settlement_currency="INR",
+            stage1_amount_difference=Decimal("10.00"),
+            stage2_amount_difference=Decimal("5.00"),
+            amount_difference=Decimal("10.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        # Nov 10 INR cross-day ORDER_TRANSACTION #2 (bus_b2, gw on Nov 11): Stage 1 +20.00, Stage 2 +0.00
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-F05-XDAY",
+            business_transaction=bus_cross,
+            gateway_transaction=gw_cross,
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.INCLUDED,
+            comparison_stage=ReconciliationResult.ComparisonStage.PAYMENT,
+            business_amount=Decimal("200.00"),
+            business_currency="INR",
+            gateway_amount=Decimal("180.00"),
+            gateway_currency="INR",
+            settlement_item_amount=Decimal("180.00"),
+            settlement_currency="INR",
+            stage1_amount_difference=Decimal("20.00"),
+            stage2_amount_difference=Decimal("0.00"),
+            amount_difference=Decimal("20.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        # Nov 10 USD MISSING_IN_BUSINESS -> falls back to Gateway date: Stage 2 -5.00 USD
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-F05-USD10",
+            business_transaction=None,
+            gateway_transaction=gw_n10_usd,
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.MISSING_IN_BUSINESS,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_AMOUNT_MISMATCH,
+            comparison_stage=ReconciliationResult.ComparisonStage.SETTLEMENT,
+            gateway_amount=Decimal("40.00"),
+            gateway_currency="USD",
+            settlement_item_amount=Decimal("45.00"),
+            settlement_currency="USD",
+            stage1_amount_difference=None,
+            stage2_amount_difference=Decimal("-5.00"),
+            amount_difference=Decimal("-5.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        # Nov 11 INR ORDER_TRANSACTION (00:00:00 IST): Stage 1 -30.00, Stage 2 -7.00
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_run,
+            record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+            order_id="ORD-F05-N11",
+            business_transaction=bus_n11,
+            gateway_transaction=gw_n11,
+            payment_match_status=ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_AMOUNT_MISMATCH,
+            comparison_stage=ReconciliationResult.ComparisonStage.PAYMENT,
+            business_amount=Decimal("120.00"),
+            business_currency="INR",
+            gateway_amount=Decimal("150.00"),
+            gateway_currency="INR",
+            settlement_item_amount=Decimal("157.00"),
+            settlement_currency="INR",
+            stage1_amount_difference=Decimal("-30.00"),
+            stage2_amount_difference=Decimal("-7.00"),
+            amount_difference=Decimal("-30.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        # SETTLEMENT_GROSS Nov 10 INR (+15.00), Nov 10 USD (+4.00), Nov 11 INR (-25.00)
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_run,
+            record_type=ReconciliationResult.RecordType.SETTLEMENT_GROSS,
+            bank_settlement=stl_n10,
+            payment_match_status=None,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_AMOUNT_MISMATCH,
+            comparison_stage=ReconciliationResult.ComparisonStage.SETTLEMENT,
+            settlement_currency="INR",
+            stage2_amount_difference=Decimal("15.00"),
+            amount_difference=Decimal("15.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_run,
+            record_type=ReconciliationResult.RecordType.SETTLEMENT_GROSS,
+            bank_settlement=stl_n10_usd,
+            payment_match_status=None,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_AMOUNT_MISMATCH,
+            comparison_stage=ReconciliationResult.ComparisonStage.SETTLEMENT,
+            settlement_currency="USD",
+            stage2_amount_difference=Decimal("4.00"),
+            amount_difference=Decimal("4.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+        ReconciliationResult.objects.create(
+            reconciliation_run=latest_run,
+            record_type=ReconciliationResult.RecordType.SETTLEMENT_GROSS,
+            bank_settlement=stl_n11,
+            payment_match_status=None,
+            settlement_match_status=ReconciliationResult.SettlementMatchStatus.SETTLEMENT_AMOUNT_MISMATCH,
+            comparison_stage=ReconciliationResult.ComparisonStage.SETTLEMENT,
+            settlement_currency="INR",
+            stage2_amount_difference=Decimal("-25.00"),
+            amount_difference=Decimal("-25.00"),
+            review_status=ReconciliationResult.ReviewStatus.OPEN,
+        )
+
+        # A. Nov 10 only (includes 23:59:59 IST + cross-day business-date row + USD gateway fallback + Nov 10 gross)
+        with self.assertNumQueries(8):
+            r_nov10 = self.admin_client.get(
+                self.financial_url,
+                {"date_from": "2026-11-10", "date_to": "2026-11-10"},
+            )
+        self.assertEqual(r_nov10.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_nov10.data["reconciliation_differences"]["scope_mode"], "latest_completed_run")
+        self.assertEqual(r_nov10.data["reconciliation_differences"]["scope_run_id"], latest_run.id)
+
+        nov10_inr_src = r_nov10.data["source_totals"]["currencies"]["INR"]
+        self.assertEqual(nov10_inr_src["business_transactions"], {"count": 2, "total_amount": "300.00"})
+        # Cross-day gw_cross is on Nov 11, so Nov 10 gateway source_total is only gw_n10 (90.00)
+        self.assertEqual(nov10_inr_src["gateway_transactions"], {"count": 1, "total_amount": "90.00"})
+        self.assertEqual(nov10_inr_src["bank_settlements"]["gross_amount"], "85.00")
+
+        nov10_inr_diff = r_nov10.data["reconciliation_differences"]["currencies"]["INR"]
+        self.assertEqual(nov10_inr_diff["stage1_payment"]["comparable_count"], 2)
+        self.assertEqual(nov10_inr_diff["stage1_payment"]["discrepancy_count"], 2)
+        self.assertEqual(nov10_inr_diff["stage1_payment"]["net_signed_difference"], "30.00")
+        self.assertEqual(nov10_inr_diff["stage1_payment"]["sum_absolute_differences"], "30.00")
+        self.assertEqual(nov10_inr_diff["stage2_order_settlement"]["comparable_count"], 2)
+        self.assertEqual(nov10_inr_diff["stage2_order_settlement"]["discrepancy_count"], 1)
+        self.assertEqual(nov10_inr_diff["stage2_order_settlement"]["net_signed_difference"], "5.00")
+        self.assertEqual(nov10_inr_diff["stage2_order_settlement"]["sum_absolute_differences"], "5.00")
+        self.assertEqual(nov10_inr_diff["stage2_settlement_gross"]["comparable_count"], 1)
+        self.assertEqual(nov10_inr_diff["stage2_settlement_gross"]["discrepancy_count"], 1)
+        self.assertEqual(nov10_inr_diff["stage2_settlement_gross"]["net_signed_difference"], "15.00")
+
+        nov10_usd_diff = r_nov10.data["reconciliation_differences"]["currencies"]["USD"]
+        self.assertEqual(nov10_usd_diff["stage1_payment"]["comparable_count"], 0)
+        self.assertEqual(nov10_usd_diff["stage2_order_settlement"]["net_signed_difference"], "-5.00")
+        self.assertEqual(nov10_usd_diff["stage2_order_settlement"]["sum_absolute_differences"], "5.00")
+        self.assertEqual(nov10_usd_diff["stage2_settlement_gross"]["net_signed_difference"], "4.00")
+
+        # B. Nov 11 only (00:00:00 IST included; Nov 10 cross-day gateway NOT double-counted in differences)
+        r_nov11 = self.finance_client.get(
+            self.financial_url,
+            {"date_from": "2026-11-11", "date_to": "2026-11-11"},
+        )
+        self.assertEqual(r_nov11.status_code, status.HTTP_200_OK)
+        nov11_inr_src = r_nov11.data["source_totals"]["currencies"]["INR"]
+        self.assertEqual(nov11_inr_src["business_transactions"], {"count": 1, "total_amount": "120.00"})
+        # source_totals includes both gw_cross (180) and gw_n11 (150) on Nov 11
+        self.assertEqual(nov11_inr_src["gateway_transactions"], {"count": 2, "total_amount": "330.00"})
+        nov11_inr_diff = r_nov11.data["reconciliation_differences"]["currencies"]["INR"]
+        self.assertEqual(nov11_inr_diff["stage1_payment"]["comparable_count"], 1)
+        self.assertEqual(nov11_inr_diff["stage1_payment"]["net_signed_difference"], "-30.00")
+        self.assertEqual(nov11_inr_diff["stage1_payment"]["sum_absolute_differences"], "30.00")
+        self.assertEqual(nov11_inr_diff["stage2_order_settlement"]["net_signed_difference"], "-7.00")
+        self.assertEqual(nov11_inr_diff["stage2_settlement_gross"]["net_signed_difference"], "-25.00")
+        # Zero USD activity on Nov 11
+        self.assertEqual(
+            r_nov11.data["reconciliation_differences"]["currencies"]["USD"]["stage2_order_settlement"]["net_signed_difference"],
+            "0.00",
+        )
+
+        # C. Single-ended bounds: date_from only (>= Nov 11) and date_to only (<= Nov 10)
+        r_from_only = self.admin_client.get(self.financial_url, {"date_from": "2026-11-11"})
+        self.assertEqual(
+            r_from_only.data["reconciliation_differences"]["currencies"]["INR"]["stage1_payment"]["net_signed_difference"],
+            "-30.00",
+        )
+        self.assertEqual(
+            r_from_only.data["reconciliation_differences"]["currencies"]["INR"]["stage2_settlement_gross"]["net_signed_difference"],
+            "-25.00",
+        )
+        r_to_only = self.admin_client.get(self.financial_url, {"date_to": "2026-11-10"})
+        self.assertEqual(
+            r_to_only.data["reconciliation_differences"]["currencies"]["INR"]["stage1_payment"]["net_signed_difference"],
+            "30.00",
+        )
+        self.assertEqual(
+            r_to_only.data["reconciliation_differences"]["currencies"]["USD"]["stage2_order_settlement"]["net_signed_difference"],
+            "-5.00",
+        )
+
+        # D. Empty date range preserves scope_mode/scope_run_id/scope_run_status and returns clean zeros
+        r_empty = self.admin_client.get(
+            self.financial_url,
+            {"date_from": "2026-12-20", "date_to": "2026-12-21"},
+        )
+        self.assertEqual(r_empty.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_empty.data["reconciliation_differences"]["scope_mode"], "latest_completed_run")
+        self.assertEqual(r_empty.data["reconciliation_differences"]["scope_run_id"], latest_run.id)
+        self.assertEqual(r_empty.data["reconciliation_differences"]["scope_run_status"], "COMPLETED")
+        for curr in ("INR", "USD"):
+            self.assertEqual(
+                r_empty.data["source_totals"]["currencies"][curr]["business_transactions"]["total_amount"],
+                "0.00",
+            )
+            for stage in ("stage1_payment", "stage2_order_settlement", "stage2_settlement_gross"):
+                blk = r_empty.data["reconciliation_differences"]["currencies"][curr][stage]
+                self.assertEqual(blk["comparable_count"], 0)
+                self.assertEqual(blk["discrepancy_count"], 0)
+                self.assertEqual(blk["net_signed_difference"], "0.00")
+                self.assertEqual(blk["sum_absolute_differences"], "0.00")
+
+        # E. Explicit historical COMPLETED run & explicit non-COMPLETED run under date filters
+        r_old_match = self.admin_client.get(
+            self.financial_url,
+            {"reconciliation_run": old_run.id, "date_from": "2026-11-10", "date_to": "2026-11-10"},
+        )
+        self.assertEqual(r_old_match.data["reconciliation_differences"]["scope_mode"], "explicit_run")
+        self.assertEqual(r_old_match.data["reconciliation_differences"]["scope_run_id"], old_run.id)
+        self.assertEqual(
+            r_old_match.data["reconciliation_differences"]["currencies"]["INR"]["stage1_payment"]["net_signed_difference"],
+            "99.00",
+        )
+        self.assertEqual(
+            r_old_match.data["reconciliation_differences"]["currencies"]["INR"]["stage2_settlement_gross"]["net_signed_difference"],
+            "12.00",
+        )
+        r_old_miss = self.admin_client.get(
+            self.financial_url,
+            {"reconciliation_run": old_run.id, "date_from": "2026-11-11", "date_to": "2026-11-11"},
+        )
+        self.assertEqual(r_old_miss.data["reconciliation_differences"]["scope_run_id"], old_run.id)
+        self.assertEqual(
+            r_old_miss.data["reconciliation_differences"]["currencies"]["INR"]["stage1_payment"]["net_signed_difference"],
+            "0.00",
+        )
+
+        failed_run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.FAILED,
+            scope_hash=hashlib.sha256(b"f05-failed-run").hexdigest(),
+            snapshot_scope={"business_transaction_ids": [bus_n10.id]},
+            error_message="Aborted",
+            triggered_by=self.admin,
+        )
+        r_failed = self.admin_client.get(
+            self.financial_url,
+            {"reconciliation_run": failed_run.id, "date_from": "2026-11-10", "date_to": "2026-11-10"},
+        )
+        self.assertEqual(r_failed.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_failed.data["reconciliation_differences"]["scope_run_id"], failed_run.id)
+        self.assertEqual(r_failed.data["reconciliation_differences"]["scope_run_status"], "FAILED")
+        self.assertEqual(
+            r_failed.data["source_totals"]["currencies"]["INR"]["business_transactions"]["total_amount"],
+            "100.00",
+        )
+        self.assertEqual(
+            r_failed.data["reconciliation_differences"]["currencies"]["INR"]["stage1_payment"]["net_signed_difference"],
+            "0.00",
+        )
+
+        # F. Combined currency + import_batch + date filters
+        r_combo = self.finance_client.get(
+            self.financial_url,
+            {
+                "currency": "INR",
+                "import_batch": bus_b2.id,
+                "date_from": "2026-11-10",
+                "date_to": "2026-11-10",
+            },
+        )
+        self.assertEqual(r_combo.status_code, status.HTTP_200_OK)
+        self.assertEqual(set(r_combo.data["reconciliation_differences"]["currencies"].keys()), {"INR"})
+        self.assertEqual(
+            r_combo.data["source_totals"]["currencies"]["INR"]["business_transactions"],
+            {"count": 1, "total_amount": "200.00"},
+        )
+        self.assertEqual(
+            r_combo.data["reconciliation_differences"]["currencies"]["INR"]["stage1_payment"]["net_signed_difference"],
+            "20.00",
+        )
+
+        # G. Unfiltered report preserves full all-date aggregation
+        r_all = self.admin_client.get(self.financial_url)
+        self.assertEqual(r_all.status_code, status.HTTP_200_OK)
+        all_inr_diff = r_all.data["reconciliation_differences"]["currencies"]["INR"]
+        # Stage 1: +10 + 20 - 30 = 0.00 net, 60.00 abs
+        self.assertEqual(all_inr_diff["stage1_payment"]["net_signed_difference"], "0.00")
+        self.assertEqual(all_inr_diff["stage1_payment"]["sum_absolute_differences"], "60.00")
+        # Stage 2 order: +5 + 0 - 7 = -2.00 net, 12.00 abs
+        self.assertEqual(all_inr_diff["stage2_order_settlement"]["net_signed_difference"], "-2.00")
+        self.assertEqual(all_inr_diff["stage2_order_settlement"]["sum_absolute_differences"], "12.00")
+        # Stage 2 gross: +15 - 25 = -10.00 net, 40.00 abs
+        self.assertEqual(all_inr_diff["stage2_settlement_gross"]["net_signed_difference"], "-10.00")
+        self.assertEqual(all_inr_diff["stage2_settlement_gross"]["sum_absolute_differences"], "40.00")

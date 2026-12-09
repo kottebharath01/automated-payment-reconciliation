@@ -10,6 +10,7 @@ from django.conf import settings
 from django.db.models import (
     Avg,
     Count,
+    DateTimeField,
     DecimalField,
     DurationField,
     ExpressionWrapper,
@@ -632,6 +633,23 @@ def get_financial_summary_report(
                 | Q(gateway_transaction__import_batch_id=parsed_batch_id)
                 | Q(bank_settlement__import_batch_id=parsed_batch_id)
             )
+        if start_dt is not None or end_dt_exclusive is not None:
+            diff_qs = diff_qs.annotate(
+                _canonical_txn_date=Coalesce(
+                    "business_transaction__transaction_date",
+                    "gateway_transaction__transaction_date",
+                    output_field=DateTimeField(),
+                )
+            )
+            order_date_q = Q(record_type=OrderType)
+            gross_date_q = Q(record_type=GrossType)
+            if start_dt is not None:
+                order_date_q &= Q(_canonical_txn_date__gte=start_dt)
+                gross_date_q &= Q(bank_settlement__settlement_date__gte=parsed_from)
+            if end_dt_exclusive is not None:
+                order_date_q &= Q(_canonical_txn_date__lt=end_dt_exclusive)
+                gross_date_q &= Q(bank_settlement__settlement_date__lte=parsed_to)
+            diff_qs = diff_qs.filter(order_date_q | gross_date_q)
 
         agg_kwargs: dict[str, Any] = {}
         for curr in target_currencies:
