@@ -1439,3 +1439,139 @@ class EndToEndWorkflowIntegrationTests(APITransactionTestCase):
         self.assertEqual(exc_rep.data["totals"]["investigating_count"], 0)
         self.assertEqual(Decimal(exc_rep.data["resolution_statistics"]["resolution_rate_percent"]), Decimal("33.33"))
         self.assertTrue(len(exc_rep.data["by_mismatch_reason"]) >= 1)
+
+    def test_partial_business_gateway_and_bank_csv_imports_in_reconciliation_workflow(self) -> None:
+        """Partial Business, Gateway, and Bank CSVs emit ordered warnings and scoped Stage 1/2 notes."""
+        admin_client, _ = self._login_client(
+            username=self.admin_user.username,
+            password=self.admin_password,
+        )
+        finance_client, _ = self._create_finance_user_via_api(
+            admin_client,
+            username="e2e_partial_all_fin",
+            email="e2e_partial_all_fin@example.com",
+        )
+
+        # 1. Partial Business CSV: 2 valid rows + 1 invalid row (EUR currency)
+        bus_csv = "\n".join(
+            [
+                "business_transaction_id,order_id,amount,currency,payment_status,transaction_date",
+                "BUS-PA-1,ORD-PA-MATCH,100.00,INR,SUCCESS,2026-12-02T10:00:00Z",
+                "BUS-PA-2,ORD-PA-MISS-GW,200.00,INR,SUCCESS,2026-12-02T10:05:00Z",
+                "BUS-PA-BAD,ORD-PA-MISS-BUS,150.00,EUR,SUCCESS,2026-12-02T10:10:00Z",
+            ]
+        )
+        bus_resp = self._upload_business_csv(
+            finance_client,
+            csv_text=bus_csv,
+            file_name="partial_e2e_bus.csv",
+        )
+        bus_batch_id = bus_resp.data["batch_id"]
+        self.assertEqual(bus_resp.data["successful_records"], 2)
+        self.assertEqual(bus_resp.data["failed_records"], 1)
+
+        # 2. Partial Gateway CSV: 2 valid rows + 1 invalid row (negative amount)
+        gw_csv = "\n".join(
+            [
+                "gateway_transaction_id,order_id,amount,currency,payment_status,transaction_date",
+                "GW-PA-1,ORD-PA-MATCH,100.00,INR,SUCCESS,2026-12-02T10:01:00Z",
+                "GW-PA-BAD,ORD-PA-MISS-GW,-5.00,INR,SUCCESS,2026-12-02T10:06:00Z",
+                "GW-PA-3,ORD-PA-MISS-BUS,150.00,INR,SUCCESS,2026-12-02T10:11:00Z",
+            ]
+        )
+        gw_resp = self._upload_gateway_csv(
+            finance_client,
+            csv_text=gw_csv,
+            file_name="partial_e2e_gw.csv",
+        )
+        gw_batch_id = gw_resp.data["batch_id"]
+        self.assertEqual(gw_resp.data["successful_records"], 2)
+        self.assertEqual(gw_resp.data["failed_records"], 1)
+
+        # 3. Partial Bank CSV: 1 valid settled item + 1 invalid unknown gateway reference
+        bank_csv = "\n".join(
+            [
+                "settlement_reference,settlement_date,currency,gross_amount,fee_amount,refund_amount,adjustment_amount,net_amount,gateway_transaction_id,item_amount",
+                "STL-PA-1,2026-12-02,INR,100.00,2.00,0.00,0.00,98.00,GW-PA-1,100.00",
+                "STL-PA-BAD,2026-12-02,INR,150.00,0.00,0.00,0.00,150.00,GW-DOES-NOT-EXIST,150.00",
+            ]
+        )
+        bank_resp = self._upload_bank_csv(
+            finance_client,
+            csv_text=bank_csv,
+            file_name="partial_e2e_bank.csv",
+        )
+        bank_batch_id = bank_resp.data["batch_id"]
+        self.assertEqual(bank_resp.data["successful_records"], 1)
+        self.assertEqual(bank_resp.data["failed_records"], 1)
+
+        # 4. Trigger reconciliation and verify warnings preserve exact Bank string + detailed non-Bank strings
+        run_resp = finance_client.post(
+            reverse("reconciliation-run-list-create"),
+            {"confirm_rerun": False},
+            format="json",
+        )
+        self.assertEqual(run_resp.status_code, status.HTTP_201_CREATED, run_resp.data)
+        self.assertTrue(run_resp.data["has_partial_bank_import"])
+        self.assertEqual(
+            run_resp.data["partial_import_warnings"],
+            [
+                (
+                    f"Business import batch #{bus_batch_id} "
+                    f"(BUSINESS, file 'partial_e2e_bus.csv', status=COMPLETED) "
+                    f"completed with 2 succeeded, 1 failed, 3 total row(s)."
+                ),
+                (
+                    f"Gateway import batch #{gw_batch_id} "
+                    f"(GATEWAY, file 'partial_e2e_gw.csv', status=COMPLETED) "
+                    f"completed with 2 succeeded, 1 failed, 3 total row(s)."
+                ),
+                f"Bank import batch #{bank_batch_id} ('partial_e2e_bank.csv') completed with 1 failed row(s).",
+            ],
+        )
+
+        # 5. Inspect results & confirm status preservation + targeted Stage 1/2 warnings
+        run_id = run_resp.data["id"]
+        results_resp = finance_client.get(
+            reverse("reconciliation-result-list"),
+            {"reconciliation_run": run_id},
+        )
+        self.assertEqual(results_resp.status_code, status.HTTP_200_OK)
+        order_results = {
+            row["order_id"]: row
+            for row in results_resp.data["results"]
+            if row["record_type"] == "ORDER_TRANSACTION"
+        }
+
+        matched_row = order_results["ORD-PA-MATCH"]
+        self.assertEqual(matched_row["payment_match_status"], "MATCHED")
+        self.assertEqual(matched_row["settlement_match_status"], "INCLUDED")
+        self.assertEqual(matched_row["review_status"], "NOT_REQUIRED")
+        self.assertFalse(matched_row["has_partial_bank_import_warning"])
+        self.assertEqual(matched_row["mismatch_reasons"], [])
+
+        miss_gw = order_results["ORD-PA-MISS-GW"]
+        self.assertEqual(miss_gw["payment_match_status"], "MISSING_IN_GATEWAY")
+        self.assertEqual(miss_gw["review_status"], "OPEN")
+        self.assertFalse(miss_gw["has_partial_bank_import_warning"])
+        self.assertIn("incomplete gateway import", " ".join(miss_gw["mismatch_reasons"]))
+
+        miss_bus = order_results["ORD-PA-MISS-BUS"]
+        self.assertEqual(miss_bus["payment_match_status"], "MISSING_IN_BUSINESS")
+        self.assertEqual(miss_bus["settlement_match_status"], "MISSING_FROM_SETTLEMENT")
+        self.assertEqual(miss_bus["review_status"], "OPEN")
+        self.assertTrue(miss_bus["has_partial_bank_import_warning"])
+        joined_mb = " ".join(miss_bus["mismatch_reasons"])
+        self.assertIn("incomplete business import", joined_mb)
+        self.assertIn("incomplete bank import", joined_mb)
+
+        # Bank exception filter continues returning only Bank-flagged exceptions
+        bank_exc_resp = finance_client.get(
+            reverse("exception-list"),
+            {"reconciliation_run": run_id, "has_partial_bank_import_warning": "true"},
+        )
+        self.assertEqual(bank_exc_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            {row["order_id"] for row in bank_exc_resp.data["results"]},
+            {"ORD-PA-MISS-BUS"},
+        )

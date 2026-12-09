@@ -20,6 +20,35 @@ from apps.reconciliation.exceptions import (
 )
 
 
+_NON_BANK_PARTIAL_SOURCE_LABELS = {
+    ImportBatch.SourceType.BUSINESS: "Business",
+    ImportBatch.SourceType.GATEWAY: "Gateway",
+}
+
+
+def _format_partial_import_warning(batch: dict) -> str:
+    """
+    Format a deterministic run-level warning string for a partial import batch.
+
+    Preserves the historical Bank warning message format intact while reporting
+    status and row counters for Business and Gateway partial imports.
+    """
+    source_type = batch["source_type"]
+    batch_id = int(batch["id"])
+    if source_type == ImportBatch.SourceType.BANK:
+        return (
+            f"Bank import batch #{batch_id} ('{batch['file_name']}') completed "
+            f"with {batch['failed_records']} failed row(s)."
+        )
+    source_label = _NON_BANK_PARTIAL_SOURCE_LABELS[source_type]
+    return (
+        f"{source_label} import batch #{batch_id} "
+        f"({source_type}, file '{batch['file_name']}', status={batch['import_status']}) "
+        f"completed with {batch['successful_records']} succeeded, "
+        f"{batch['failed_records']} failed, {batch['total_records']} total row(s)."
+    )
+
+
 @dataclass(frozen=True)
 class ReconciliationSnapshot:
     """Immutable in-memory container holding the exact 7-list snapshot and warnings."""
@@ -29,6 +58,10 @@ class ReconciliationSnapshot:
     has_partial_bank_import: bool
     partial_import_warnings: list[str]
     partial_bank_batch_ids: frozenset[int]
+    has_partial_business_import: bool = False
+    has_partial_gateway_import: bool = False
+    partial_business_batch_ids: frozenset[int] = frozenset()
+    partial_gateway_batch_ids: frozenset[int] = frozenset()
 
 
 def set_repeatable_read_isolation() -> None:
@@ -64,31 +97,43 @@ def capture_reconciliation_snapshot() -> ReconciliationSnapshot:
             import_status=ImportBatch.ImportStatus.COMPLETED,
             successful_records__gte=1,
         )
-        .values("id", "source_type", "file_name", "failed_records")
+        .values(
+            "id",
+            "source_type",
+            "file_name",
+            "import_status",
+            "total_records",
+            "successful_records",
+            "failed_records",
+        )
         .order_by("id")
     )
 
     business_batch_ids: list[int] = []
     gateway_batch_ids: list[int] = []
     bank_batch_ids: list[int] = []
+    partial_business_ids: set[int] = set()
+    partial_gateway_ids: set[int] = set()
     partial_bank_ids: set[int] = set()
     partial_import_warnings: list[str] = []
 
+    batch_buckets = {
+        ImportBatch.SourceType.BUSINESS: (business_batch_ids, partial_business_ids),
+        ImportBatch.SourceType.GATEWAY: (gateway_batch_ids, partial_gateway_ids),
+        ImportBatch.SourceType.BANK: (bank_batch_ids, partial_bank_ids),
+    }
+
     for batch in eligible_batches:
         source_type = batch["source_type"]
+        bucket = batch_buckets.get(source_type)
+        if bucket is None:
+            continue
         batch_id = int(batch["id"])
-        if source_type == ImportBatch.SourceType.BUSINESS:
-            business_batch_ids.append(batch_id)
-        elif source_type == ImportBatch.SourceType.GATEWAY:
-            gateway_batch_ids.append(batch_id)
-        elif source_type == ImportBatch.SourceType.BANK:
-            bank_batch_ids.append(batch_id)
-            if batch["failed_records"] > 0:
-                partial_bank_ids.add(batch_id)
-                partial_import_warnings.append(
-                    f"Bank import batch #{batch_id} ('{batch['file_name']}') completed "
-                    f"with {batch['failed_records']} failed row(s)."
-                )
+        target_ids, target_partial_ids = bucket
+        target_ids.append(batch_id)
+        if batch["failed_records"] > 0:
+            target_partial_ids.add(batch_id)
+            partial_import_warnings.append(_format_partial_import_warning(batch))
 
     business_transaction_ids = list(
         BusinessTransaction.objects.filter(
@@ -137,4 +182,8 @@ def capture_reconciliation_snapshot() -> ReconciliationSnapshot:
         has_partial_bank_import=bool(partial_bank_ids),
         partial_import_warnings=partial_import_warnings,
         partial_bank_batch_ids=frozenset(partial_bank_ids),
+        has_partial_business_import=bool(partial_business_ids),
+        has_partial_gateway_import=bool(partial_gateway_ids),
+        partial_business_batch_ids=frozenset(partial_business_ids),
+        partial_gateway_batch_ids=frozenset(partial_gateway_ids),
     )

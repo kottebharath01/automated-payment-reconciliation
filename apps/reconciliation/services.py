@@ -241,6 +241,8 @@ def _execute_reconciliation_tier2(
                         items=gw_items,
                         has_eligible_bank_batches=has_eligible_bank_batches,
                         has_partial_bank_import=snapshot.has_partial_bank_import,
+                        has_partial_business_import=snapshot.has_partial_business_import,
+                        has_partial_gateway_import=snapshot.has_partial_gateway_import,
                     )
                 )
 

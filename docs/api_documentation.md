@@ -149,6 +149,12 @@ All `/api/payments/*` routes require **`IsAdminOrFinanceRole`**. Transaction and
 - **Auth:** `IsAdminOrFinanceRole`
 - **Query Allowlist:** `run_status`, `is_rerun`, `page`.
 - **Response (`200 OK`):** Paginated list of `ReconciliationRun` summaries (`id`, `run_status`, `scope_hash`, `is_rerun`, `has_partial_bank_import`, `partial_import_warnings`, `total_records`, `matched_count`, `mismatched_count`, `business_batch_count`, `gateway_batch_count`, `bank_batch_count`, `error_message`, `triggered_by`, `started_at`, `completed_at`).
+- **Partial-Import Warning Semantics:**
+  - `partial_import_warnings` (`list[str]`) emits one deterministic entry per eligible `COMPLETED` partial batch (`failed_records > 0`) across `BUSINESS`, `GATEWAY`, and `BANK` imports in ascending batch ID order:
+    - **Business / Gateway:** `"{Business|Gateway} import batch #<id> (<SOURCE_TYPE>, file '<file_name>', status=COMPLETED) completed with <successful_records> succeeded, <failed_records> failed, <total_records> total row(s)."`
+    - **Bank (preserved format):** `"Bank import batch #<id> ('<file_name>') completed with <failed_records> failed row(s)."`
+  - `has_partial_bank_import` remains strictly `BANK`-specific (`true` only when at least one participating `BANK` batch had `failed_records > 0`; likewise `runs.partial_import_runs` in `/api/reports/reconciliation-summary/` reflects `has_partial_bank_import`).
+  - Historical `ReconciliationRun` and `ReconciliationResult` rows are immutable snapshots and are not backfilled retroactively.
 
 ### `POST /api/reconciliation/runs/`
 - **Auth / Parser:** `IsAdminOrFinanceRole`, `DecimalSafeJSONParser`.
@@ -171,7 +177,7 @@ All `/api/payments/*` routes require **`IsAdminOrFinanceRole`**. Transaction and
 - **Auth:** `IsAdminOrFinanceRole`
 - **Query Allowlist (`11` params):**
   `page`, `reconciliation_run`, `record_type`, `payment_match_status`, `settlement_match_status`, `review_status`, `order_id`, `business_currency`, `gateway_currency`, `settlement_currency`, `has_partial_bank_import_warning`.
-- **Notes:** Rejects ambiguous `?currency=` with `400 Bad Request`. Currency filters accept `"INR"`, `"USD"`, or `"NULL"` (for `IS NULL`).
+- **Notes:** Rejects ambiguous `?currency=` with `400 Bad Request`. Currency filters accept `"INR"`, `"USD"`, or `"NULL"` (for `IS NULL`). For `ORDER_TRANSACTION` records, partial `BUSINESS` / `GATEWAY` batches append a conditional advisory note to `mismatch_reasons` on `MISSING_IN_BUSINESS` / `MISSING_IN_GATEWAY` without changing `payment_match_status` or `review_status` (`OPEN`). The `has_partial_bank_import_warning` boolean field and query parameter (on both `/api/reconciliation/results/` and `/api/exceptions/`) retain their strictly `BANK`-specific Stage 2 (`MISSING_FROM_SETTLEMENT`) and `SETTLEMENT_GROSS` semantics.
 
 ### `GET /api/reconciliation/results/<id>/`
 - **Auth:** `IsAdminOrFinanceRole`

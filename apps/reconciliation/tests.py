@@ -1278,6 +1278,143 @@ class ReconciliationSnapshotAndHashTests(TransactionTestCase):
                 with self.assertRaises(ReconciliationIsolationError):
                     set_repeatable_read_isolation()
 
+    def test_partial_import_warnings_across_business_gateway_and_bank_batches(self) -> None:
+        """Snapshot detects partial BUSINESS/GATEWAY/BANK batches deterministically while keeping Bank format."""
+        dt = self.dt
+        clean_bus = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="clean_bus.csv",
+            file_hash=hashlib.sha256(b"clean-bus-part").hexdigest(),
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-CLN-1",
+            order_id="ORD-CLN-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=dt,
+            import_batch=clean_bus,
+            created_by=self.user,
+        )
+        ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="zero_gw.csv",
+            file_hash=hashlib.sha256(b"zero-gw-part").hexdigest(),
+            total_records=2,
+            successful_records=0,
+            failed_records=2,
+            import_status=ImportBatch.ImportStatus.FAILED,
+        )
+        ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="proc_bank.csv",
+            file_hash=hashlib.sha256(b"proc-bank-part").hexdigest(),
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+
+        # Clean/FAILED/PROCESSING batches produce zero warnings
+        with transaction.atomic():
+            set_repeatable_read_isolation()
+            clean_snap = capture_reconciliation_snapshot()
+        self.assertFalse(clean_snap.has_partial_business_import)
+        self.assertFalse(clean_snap.has_partial_gateway_import)
+        self.assertFalse(clean_snap.has_partial_bank_import)
+        self.assertEqual(clean_snap.partial_import_warnings, [])
+
+        # Partial BUSINESS alone does not set has_partial_bank_import
+        bus_partial = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="bus_part.csv",
+            file_hash=hashlib.sha256(b"bus-part-1").hexdigest(),
+            total_records=5,
+            successful_records=4,
+            failed_records=1,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        with transaction.atomic():
+            set_repeatable_read_isolation()
+            bus_snap = capture_reconciliation_snapshot()
+        self.assertTrue(bus_snap.has_partial_business_import)
+        self.assertFalse(bus_snap.has_partial_gateway_import)
+        self.assertFalse(bus_snap.has_partial_bank_import)
+        self.assertEqual(bus_snap.partial_business_batch_ids, frozenset({bus_partial.id}))
+        expected_bus_warn = (
+            f"Business import batch #{bus_partial.id} "
+            f"(BUSINESS, file 'bus_part.csv', status=COMPLETED) "
+            f"completed with 4 succeeded, 1 failed, 5 total row(s)."
+        )
+        self.assertEqual(bus_snap.partial_import_warnings, [expected_bus_warn])
+
+        # Add partial GATEWAY + BANK + second partial BUSINESS -> deterministic id order & exact Bank format
+        gw_partial = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="gw_part.csv",
+            file_hash=hashlib.sha256(b"gw-part-1").hexdigest(),
+            total_records=10,
+            successful_records=7,
+            failed_records=3,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        bank_partial = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="bank_part.csv",
+            file_hash=hashlib.sha256(b"bank-part-1").hexdigest(),
+            total_records=6,
+            successful_records=4,
+            failed_records=2,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        bus_partial_2 = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="bus_part_2.csv",
+            file_hash=hashlib.sha256(b"bus-part-2").hexdigest(),
+            total_records=3,
+            successful_records=2,
+            failed_records=1,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        with transaction.atomic():
+            set_repeatable_read_isolation()
+            multi_snap = capture_reconciliation_snapshot()
+
+        expected_gw_warn = (
+            f"Gateway import batch #{gw_partial.id} "
+            f"(GATEWAY, file 'gw_part.csv', status=COMPLETED) "
+            f"completed with 7 succeeded, 3 failed, 10 total row(s)."
+        )
+        expected_bank_warn = (
+            f"Bank import batch #{bank_partial.id} ('bank_part.csv') completed with 2 failed row(s)."
+        )
+        expected_bus_warn_2 = (
+            f"Business import batch #{bus_partial_2.id} "
+            f"(BUSINESS, file 'bus_part_2.csv', status=COMPLETED) "
+            f"completed with 2 succeeded, 1 failed, 3 total row(s)."
+        )
+        self.assertTrue(multi_snap.has_partial_business_import)
+        self.assertTrue(multi_snap.has_partial_gateway_import)
+        self.assertTrue(multi_snap.has_partial_bank_import)
+        self.assertEqual(
+            multi_snap.partial_business_batch_ids,
+            frozenset({bus_partial.id, bus_partial_2.id}),
+        )
+        self.assertEqual(multi_snap.partial_gateway_batch_ids, frozenset({gw_partial.id}))
+        self.assertEqual(multi_snap.partial_bank_batch_ids, frozenset({bank_partial.id}))
+        self.assertEqual(
+            multi_snap.partial_import_warnings,
+            [expected_bus_warn, expected_gw_warn, expected_bank_warn, expected_bus_warn_2],
+        )
+
 
 class ReconciliationMatchingEngineTests(TestCase):
     """Verify Stage 1, Stage 2, Settlement Gross, difference precedence, warnings, and overflow checks."""
@@ -1617,6 +1754,88 @@ class ReconciliationMatchingEngineTests(TestCase):
         self.assertEqual(res_diff.settlement_item_amount, Decimal("9500.00"))
         self.assertEqual(res_diff.stage2_amount_difference, Decimal("500.00"))
         self.assertEqual(res_diff.amount_difference, Decimal("500.00"))
+
+    def test_stage1_partial_business_and_gateway_advisory_warnings(self) -> None:
+        """Stage 1 annotates MISSING_IN_BUSINESS/MISSING_IN_GATEWAY only when relevant side is partial."""
+        b_ok = self._bus("SP1", amount="100.00", currency="INR", status="SUCCESS")
+        g_ok = self._gw("SP1", amount="100.00", currency="INR", status="SUCCESS")
+
+        # Without partial context -> base 1-sentence reason only
+        st_mb0, _, reasons_mb0 = evaluate_stage1(None, g_ok)
+        self.assertEqual(st_mb0, ReconciliationResult.PaymentMatchStatus.MISSING_IN_BUSINESS)
+        self.assertEqual(len(reasons_mb0), 1)
+        st_mg0, _, reasons_mg0 = evaluate_stage1(b_ok, None)
+        self.assertEqual(st_mg0, ReconciliationResult.PaymentMatchStatus.MISSING_IN_GATEWAY)
+        self.assertEqual(len(reasons_mg0), 1)
+
+        # Partial BUSINESS annotates MISSING_IN_BUSINESS without mutating status or review_status
+        res_mb = build_order_transaction_result(
+            run=self.run,
+            order_id=g_ok.order_id,
+            bus_txn=None,
+            gw_txn=g_ok,
+            items=[],
+            has_eligible_bank_batches=False,
+            has_partial_bank_import=False,
+            has_partial_business_import=True,
+            has_partial_gateway_import=False,
+        )
+        res_mb.full_clean()
+        self.assertEqual(res_mb.payment_match_status, ReconciliationResult.PaymentMatchStatus.MISSING_IN_BUSINESS)
+        self.assertEqual(res_mb.review_status, ReconciliationResult.ReviewStatus.OPEN)
+        self.assertFalse(res_mb.has_partial_bank_import_warning)
+        self.assertEqual(len(res_mb.mismatch_reasons), 2)
+        self.assertIn("incomplete business import", res_mb.mismatch_reasons[1])
+
+        # Partial GATEWAY annotates MISSING_IN_GATEWAY without mutating status or review_status
+        res_mg = build_order_transaction_result(
+            run=self.run,
+            order_id=b_ok.order_id,
+            bus_txn=b_ok,
+            gw_txn=None,
+            items=[],
+            has_eligible_bank_batches=False,
+            has_partial_bank_import=False,
+            has_partial_business_import=False,
+            has_partial_gateway_import=True,
+        )
+        res_mg.full_clean()
+        self.assertEqual(res_mg.payment_match_status, ReconciliationResult.PaymentMatchStatus.MISSING_IN_GATEWAY)
+        self.assertEqual(res_mg.review_status, ReconciliationResult.ReviewStatus.OPEN)
+        self.assertFalse(res_mg.has_partial_bank_import_warning)
+        self.assertEqual(len(res_mg.mismatch_reasons), 2)
+        self.assertIn("incomplete gateway import", res_mg.mismatch_reasons[1])
+
+        # Unrelated MATCHED, AMOUNT_MISMATCH, CURRENCY_MISMATCH, and STATUS_MISMATCH get NO new warning
+        res_match = build_order_transaction_result(
+            run=self.run,
+            order_id=b_ok.order_id,
+            bus_txn=b_ok,
+            gw_txn=g_ok,
+            items=[],
+            has_eligible_bank_batches=False,
+            has_partial_bank_import=False,
+            has_partial_business_import=True,
+            has_partial_gateway_import=True,
+        )
+        self.assertEqual(res_match.payment_match_status, ReconciliationResult.PaymentMatchStatus.MATCHED)
+        self.assertEqual(res_match.mismatch_reasons, [])
+
+        for label, b_kw, g_kw in (
+            ("AMT", {"amount": "120.00"}, {"amount": "100.00"}),
+            ("CUR", {"currency": "INR"}, {"currency": "USD"}),
+            ("STS", {"status": "SUCCESS"}, {"status": "FAILED"}),
+        ):
+            bx = self._bus(f"SP-{label}", **b_kw)
+            gx = self._gw(f"SP-{label}", **g_kw)
+            _, _, reasons_x = evaluate_stage1(
+                bx,
+                gx,
+                has_partial_business_import=True,
+                has_partial_gateway_import=True,
+            )
+            self.assertEqual(len(reasons_x), 1)
+            self.assertNotIn("incomplete", reasons_x[0])
 
 
 class ReconciliationServiceIntegrationAndConcurrencyTests(TransactionTestCase):
@@ -2345,6 +2564,257 @@ class ReconciliationServiceIntegrationAndConcurrencyTests(TransactionTestCase):
             ).count(),
             2,
         )
+
+    def test_partial_business_and_gateway_runs_and_historical_run_immutability(self) -> None:
+        """Partial Business+Gateway runs emit run warnings and Stage 1 notes while leaving history unchanged."""
+        clean_bus = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="clean_hist_bus.csv",
+            file_hash=hashlib.sha256(b"clean-hist-bus").hexdigest(),
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        clean_gw = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="clean_hist_gw.csv",
+            file_hash=hashlib.sha256(b"clean-hist-gw").hexdigest(),
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-HIST-1",
+            order_id="ORD-HIST-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=clean_gw,
+            created_by=self.user,
+        )
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-HIST-OK",
+            order_id="ORD-HIST-OK",
+            amount=Decimal("50.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=clean_bus,
+            created_by=self.user,
+        )
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-HIST-OK",
+            order_id="ORD-HIST-OK",
+            amount=Decimal("50.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=clean_gw,
+            created_by=self.user,
+        )
+
+        # Historical Run 1 with zero partial batches
+        run1 = trigger_reconciliation(user=self.user)
+        self.assertFalse(run1.has_partial_bank_import)
+        self.assertEqual(run1.partial_import_warnings, [])
+        run1_hist_mb = run1.results.get(order_id="ORD-HIST-1")
+        self.assertEqual(len(run1_hist_mb.mismatch_reasons), 1)
+
+        # Now add partial BUSINESS and partial GATEWAY batches with matched, mismatch, and missing orders
+        part_bus = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="part_svc_bus.csv",
+            file_hash=hashlib.sha256(b"part-svc-bus").hexdigest(),
+            total_records=4,
+            successful_records=2,
+            failed_records=2,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        part_gw = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="part_svc_gw.csv",
+            file_hash=hashlib.sha256(b"part-svc-gw").hexdigest(),
+            total_records=3,
+            successful_records=2,
+            failed_records=1,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        # Missing in Gateway
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-PART-MG",
+            order_id="ORD-PART-MG",
+            amount=Decimal("75.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=part_bus,
+            created_by=self.user,
+        )
+        # Paired Amount Mismatch (no partial Stage 1 warning)
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-PART-AMT",
+            order_id="ORD-PART-AMT",
+            amount=Decimal("200.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=part_bus,
+            created_by=self.user,
+        )
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-PART-AMT",
+            order_id="ORD-PART-AMT",
+            amount=Decimal("180.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=part_gw,
+            created_by=self.user,
+        )
+        # Missing in Business (from partial GW)
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-PART-MB",
+            order_id="ORD-PART-MB",
+            amount=Decimal("90.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=part_gw,
+            created_by=self.user,
+        )
+
+        run2 = trigger_reconciliation(user=self.user)
+        self.assertFalse(run2.has_partial_bank_import)
+        self.assertEqual(
+            run2.partial_import_warnings,
+            [
+                (
+                    f"Business import batch #{part_bus.id} "
+                    f"(BUSINESS, file 'part_svc_bus.csv', status=COMPLETED) "
+                    f"completed with 2 succeeded, 2 failed, 4 total row(s)."
+                ),
+                (
+                    f"Gateway import batch #{part_gw.id} "
+                    f"(GATEWAY, file 'part_svc_gw.csv', status=COMPLETED) "
+                    f"completed with 2 succeeded, 1 failed, 3 total row(s)."
+                ),
+            ],
+        )
+
+        r2_mb = run2.results.get(order_id="ORD-PART-MB")
+        self.assertEqual(r2_mb.payment_match_status, ReconciliationResult.PaymentMatchStatus.MISSING_IN_BUSINESS)
+        self.assertEqual(r2_mb.review_status, ReconciliationResult.ReviewStatus.OPEN)
+        self.assertFalse(r2_mb.has_partial_bank_import_warning)
+        self.assertEqual(len(r2_mb.mismatch_reasons), 2)
+        self.assertIn("incomplete business import", r2_mb.mismatch_reasons[1])
+
+        r2_mg = run2.results.get(order_id="ORD-PART-MG")
+        self.assertEqual(r2_mg.payment_match_status, ReconciliationResult.PaymentMatchStatus.MISSING_IN_GATEWAY)
+        self.assertEqual(r2_mg.review_status, ReconciliationResult.ReviewStatus.OPEN)
+        self.assertFalse(r2_mg.has_partial_bank_import_warning)
+        self.assertEqual(len(r2_mg.mismatch_reasons), 2)
+        self.assertIn("incomplete gateway import", r2_mg.mismatch_reasons[1])
+
+        r2_amt = run2.results.get(order_id="ORD-PART-AMT")
+        self.assertEqual(r2_amt.payment_match_status, ReconciliationResult.PaymentMatchStatus.AMOUNT_MISMATCH)
+        self.assertEqual(len(r2_amt.mismatch_reasons), 1)
+        self.assertNotIn("incomplete", r2_amt.mismatch_reasons[0])
+
+        r2_ok = run2.results.get(order_id="ORD-HIST-OK")
+        self.assertEqual(r2_ok.review_status, ReconciliationResult.ReviewStatus.NOT_REQUIRED)
+        self.assertEqual(r2_ok.mismatch_reasons, [])
+
+        # Historical Run 1 remains completely untouched
+        run1.refresh_from_db()
+        run1_hist_mb.refresh_from_db()
+        self.assertEqual(run1.partial_import_warnings, [])
+        self.assertEqual(len(run1_hist_mb.mismatch_reasons), 1)
+
+    def test_order_missing_from_both_partial_business_and_gateway_batches(self) -> None:
+        """Order dropped by both partial CSVs produces no result row while run persists both warnings."""
+        part_bus = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="both_miss_bus.csv",
+            file_hash=hashlib.sha256(b"both-miss-bus").hexdigest(),
+            total_records=2,
+            successful_records=1,
+            failed_records=1,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        part_gw = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="both_miss_gw.csv",
+            file_hash=hashlib.sha256(b"both-miss-gw").hexdigest(),
+            total_records=2,
+            successful_records=1,
+            failed_records=1,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        # ORD-BOTH-MISS failed validation in both CSVs so neither side persisted a row;
+        # ORD-BOTH-OK succeeded on both sides cleanly.
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-BOTH-OK",
+            order_id="ORD-BOTH-OK",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=part_bus,
+            created_by=self.user,
+        )
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-BOTH-OK",
+            order_id="ORD-BOTH-OK",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=part_gw,
+            created_by=self.user,
+        )
+
+        run = trigger_reconciliation(user=self.user)
+        self.assertEqual(run.run_status, ReconciliationRun.RunStatus.COMPLETED)
+        self.assertEqual(run.total_records, 1)
+        self.assertEqual(run.matched_count, 1)
+        self.assertEqual(run.mismatched_count, 0)
+        self.assertFalse(run.has_partial_bank_import)
+        self.assertEqual(
+            run.partial_import_warnings,
+            [
+                (
+                    f"Business import batch #{part_bus.id} "
+                    f"(BUSINESS, file 'both_miss_bus.csv', status=COMPLETED) "
+                    f"completed with 1 succeeded, 1 failed, 2 total row(s)."
+                ),
+                (
+                    f"Gateway import batch #{part_gw.id} "
+                    f"(GATEWAY, file 'both_miss_gw.csv', status=COMPLETED) "
+                    f"completed with 1 succeeded, 1 failed, 2 total row(s)."
+                ),
+            ],
+        )
+
+        self.assertFalse(
+            run.results.filter(
+                record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+                order_id="ORD-BOTH-MISS",
+            ).exists()
+        )
+        ok_res = run.results.get(order_id="ORD-BOTH-OK")
+        self.assertEqual(ok_res.payment_match_status, ReconciliationResult.PaymentMatchStatus.MATCHED)
+        self.assertEqual(ok_res.review_status, ReconciliationResult.ReviewStatus.NOT_REQUIRED)
+        self.assertFalse(ok_res.has_partial_bank_import_warning)
+        self.assertEqual(ok_res.mismatch_reasons, [])
 
 
 def _create_phase6_users():
@@ -3136,6 +3606,99 @@ class ReconciliationAPITests(APITransactionTestCase):
         self.assertEqual(len(page2.data["results"]), 5)
         self.assertIsNone(page2.data["next"])
         self.assertIsNotNone(page2.data["previous"])
+
+    def test_partial_business_and_gateway_warnings_preserve_api_and_bank_filters(self) -> None:
+        """API returns non-bank partial warnings in partial_import_warnings without flipping Bank flags/filters."""
+        fin_client = APIClient()
+        fin_client.credentials(HTTP_AUTHORIZATION=f"Token {self.finance_token.key}")
+
+        bus_partial = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="api_part_bus.csv",
+            file_hash=hashlib.sha256(b"api-part-bus").hexdigest(),
+            total_records=3,
+            successful_records=2,
+            failed_records=1,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        gw_partial = ImportBatch.objects.create(
+            uploaded_by=self.finance,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="api_part_gw.csv",
+            file_hash=hashlib.sha256(b"api-part-gw").hexdigest(),
+            total_records=3,
+            successful_records=2,
+            failed_records=1,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-APIP-OK",
+            order_id="ORD-APIP-OK",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=bus_partial,
+            created_by=self.finance,
+        )
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-APIP-OK",
+            order_id="ORD-APIP-OK",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=gw_partial,
+            created_by=self.finance,
+        )
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-APIP-MG",
+            order_id="ORD-APIP-MG",
+            amount=Decimal("200.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=bus_partial,
+            created_by=self.finance,
+        )
+        GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-APIP-MB",
+            order_id="ORD-APIP-MB",
+            amount=Decimal("300.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=gw_partial,
+            created_by=self.finance,
+        )
+
+        create_res = fin_client.post(self.runs_url, {}, format="json")
+        self.assertEqual(create_res.status_code, status.HTTP_201_CREATED)
+        run_id = create_res.data["id"]
+        self.assertFalse(create_res.data["has_partial_bank_import"])
+        self.assertEqual(len(create_res.data["partial_import_warnings"]), 2)
+        self.assertIn("Business import batch", create_res.data["partial_import_warnings"][0])
+        self.assertIn("Gateway import batch", create_res.data["partial_import_warnings"][1])
+
+        list_res = fin_client.get(self.runs_url)
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        listed_run = next(item for item in list_res.data["results"] if item["id"] == run_id)
+        self.assertFalse(listed_run["has_partial_bank_import"])
+        self.assertEqual(listed_run["partial_import_warnings"], create_res.data["partial_import_warnings"])
+
+        detail_res = fin_client.get(reverse("reconciliation-run-detail", args=[run_id]))
+        self.assertEqual(detail_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_res.data["partial_import_warnings"], create_res.data["partial_import_warnings"])
+        self.assertFalse(detail_res.data["has_partial_bank_import"])
+
+        # Bank-only query filter remains unaffected when only Business and Gateway are partial
+        bank_warn_res = fin_client.get(
+            self.results_url,
+            {"reconciliation_run": run_id, "has_partial_bank_import_warning": "true"},
+        )
+        self.assertEqual(bank_warn_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(bank_warn_res.data["count"], 0)
 
 
 class ReconciliationFilterTests(APITransactionTestCase):

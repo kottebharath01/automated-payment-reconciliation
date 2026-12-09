@@ -133,15 +133,15 @@ Every `POST /api/reconciliation/runs/` executes deterministically across all eli
    - Collects eligible `BusinessTransaction`, `GatewayTransaction`, `BankSettlement`, `BankSettlementItem`, and linked `ImportBatch` IDs into a frozen 7-list `snapshot_scope` JSON payload and computes a deterministic `scope_hash`.
    - Rejects an empty scope (`400 Bad Request`).
    - If the exact `scope_hash` has already been executed and `confirm_rerun` is `false` (default), rejects with `409 Conflict`. Setting `{"confirm_rerun": true}` marks `is_rerun=True` and executes a new historical run.
-   - Detects any `BANK` batch in scope that completed with `failed_records > 0` and flags `has_partial_bank_import=True` plus `partial_import_warnings`.
+   - Detects any eligible `BUSINESS`, `GATEWAY`, or `BANK` batch in scope that completed with `failed_records > 0`, emitting deterministic per-batch warnings into `partial_import_warnings` (preserving the exact historical Bank string format and using a detailed counter/status format for Business and Gateway). Tracks in-memory `has_partial_business_import` and `has_partial_gateway_import` flags on `ReconciliationSnapshot` while keeping persisted `has_partial_bank_import` and `has_partial_bank_import_warning` strictly `BANK`-specific.
 3. **Stage 1 & Stage 2 Matching (`apps/reconciliation/matching.py`):**
    - **Order-level records (`ORDER_TRANSACTION`):**
-     - **Stage 1 (Payment):** Matches `BusinessTransaction` to `GatewayTransaction` by `order_id`. Evaluates `MATCHED`, `MISSING_IN_BUSINESS`, `MISSING_IN_GATEWAY`, `CURRENCY_MISMATCH`, `AMOUNT_MISMATCH` (recording exact `stage1_amount_difference`), and `STATUS_MISMATCH`.
+     - **Stage 1 (Payment):** Matches `BusinessTransaction` to `GatewayTransaction` by `order_id`. Evaluates `MATCHED`, `MISSING_IN_BUSINESS`, `MISSING_IN_GATEWAY`, `CURRENCY_MISMATCH`, `AMOUNT_MISMATCH` (recording exact `stage1_amount_difference`), and `STATUS_MISMATCH`. When a participating `BUSINESS` or `GATEWAY` batch is partial, `MISSING_IN_BUSINESS` / `MISSING_IN_GATEWAY` records receive a conditional advisory explanation in `mismatch_reasons` without altering `payment_match_status` or `review_status` (`OPEN`).
      - **Stage 2 Order Settlement:** Compares matched `GatewayTransaction` against `BankSettlementItem` / `BankSettlement` (`INCLUDED` vs. `MISSING_FROM_SETTLEMENT`, `SETTLEMENT_AMOUNT_MISMATCH`, `SETTLEMENT_CURRENCY_MISMATCH`, or `NOT_CHECKED` when Stage 1 cannot feed Stage 2 cleanly).
    - **Settlement Header Records (`SETTLEMENT_GROSS`):**
      - Compares each `BankSettlement.gross_amount` against the sum of same-currency `BankSettlementItem.item_amount` rows for that settlement (`INCLUDED` vs. `SETTLEMENT_AMOUNT_MISMATCH` / `SETTLEMENT_CURRENCY_MISMATCH`), recording `stage2_amount_difference`.
 4. **Historical Result Preservation:**
-   - Each run writes new `ReconciliationResult` rows scoped to `reconciliation_run`. Historical runs and their exception review states are never overwritten by later reruns, so financial difference reports explicitly operate on a single run (`scope_mode`: `explicit_run_snapshot` / `latest_completed_run`) rather than summing across reruns.
+   - Each run writes new `ReconciliationResult` rows scoped to `reconciliation_run`. Historical runs, their warning metadata, and their exception review states are immutable snapshots and are never backfilled or overwritten by later reruns, so financial difference reports explicitly operate on a single run (`scope_mode`: `explicit_run_snapshot` / `latest_completed_run`) rather than summing across reruns.
 
 ---
 

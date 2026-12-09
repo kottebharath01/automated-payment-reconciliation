@@ -70,12 +70,16 @@ def compute_review_status(
 def evaluate_stage1(
     bus_txn: BusinessTransaction | None,
     gw_txn: GatewayTransaction | None,
+    *,
+    has_partial_business_import: bool = False,
+    has_partial_gateway_import: bool = False,
 ) -> tuple[str, Decimal | None, list[str]]:
     """
     Evaluate Stage 1 (BusinessTransaction vs GatewayTransaction) for one order_id.
 
     Precedence: CURRENCY_MISMATCH > AMOUNT_MISMATCH > STATUS_MISMATCH > MATCHED.
-    Preserves every applicable mismatch reason alongside missing-record statuses.
+    Preserves every applicable mismatch reason alongside missing-record statuses
+    and appends conditional advisory context when the missing side had partial CSV imports.
     """
     Status = ReconciliationResult.PaymentMatchStatus
 
@@ -83,17 +87,29 @@ def evaluate_stage1(
         raise ReconciliationError("Stage 1 requires at least one transaction for an order_id.")
 
     if bus_txn is None:
+        reasons = ["Order exists in gateway records but is missing in business records."]
+        if has_partial_business_import:
+            reasons.append(
+                "One or more participating business import batches had failed rows; "
+                "missing business record may reflect an incomplete business import."
+            )
         return (
             Status.MISSING_IN_BUSINESS,
             None,
-            ["Order exists in gateway records but is missing in business records."],
+            reasons,
         )
 
     if gw_txn is None:
+        reasons = ["Order exists in business records but is missing in gateway records."]
+        if has_partial_gateway_import:
+            reasons.append(
+                "One or more participating gateway import batches had failed rows; "
+                "missing gateway record may reflect an incomplete gateway import."
+            )
         return (
             Status.MISSING_IN_GATEWAY,
             None,
-            ["Order exists in business records but is missing in gateway records."],
+            reasons,
         )
 
     reasons: list[str] = []
@@ -282,9 +298,16 @@ def build_order_transaction_result(
     items: list[BankSettlementItem],
     has_eligible_bank_batches: bool,
     has_partial_bank_import: bool,
+    has_partial_business_import: bool = False,
+    has_partial_gateway_import: bool = False,
 ) -> ReconciliationResult:
     """Build one unsaved `ORDER_TRANSACTION` ReconciliationResult for a distinct order_id."""
-    payment_status, stage1_diff, stage1_reasons = evaluate_stage1(bus_txn, gw_txn)
+    payment_status, stage1_diff, stage1_reasons = evaluate_stage1(
+        bus_txn,
+        gw_txn,
+        has_partial_business_import=has_partial_business_import,
+        has_partial_gateway_import=has_partial_gateway_import,
+    )
     (
         settlement_status,
         settlement_item_amount,
