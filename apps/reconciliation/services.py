@@ -29,6 +29,7 @@ from apps.reconciliation.matching import (
     build_settlement_gross_result,
 )
 from apps.reconciliation.models import ReconciliationResult, ReconciliationRun
+from apps.reconciliation import snapshot as _snapshot_module
 from apps.reconciliation.snapshot import (
     ReconciliationSnapshot,
     capture_reconciliation_snapshot,
@@ -42,6 +43,17 @@ logger = logging.getLogger(__name__)
 
 SINGLE_RUNNING_RUN_CONSTRAINT = "uniq_single_active_reconciliation_run"
 MAX_ERROR_MESSAGE_LENGTH = 500
+RECONCILIATION_RESULT_BULK_SIZE = 1000
+
+
+def _iter_chunked_by_ids(queryset, *, ids: list[int], chunk_size: int):
+    """Yield ordered ORM records across bounded `id__in` slices without hitting bind limits."""
+    if not ids:
+        return
+    resolved_chunk_size = max(1, int(chunk_size))
+    for start in range(0, len(ids), resolved_chunk_size):
+        chunk = ids[start : start + resolved_chunk_size]
+        yield from queryset.filter(id__in=chunk).order_by("id")
 
 
 class _RunNotRunningError(Exception):
@@ -195,44 +207,77 @@ def _execute_reconciliation_tier2(
                 raise _RunNotRunningError(run.run_status)
 
             scope = snapshot.snapshot_scope
-            bus_txns = list(
-                BusinessTransaction.objects.filter(
-                    id__in=scope["business_transaction_ids"]
-                ).order_by("id")
-            )
-            gw_txns = list(
-                GatewayTransaction.objects.filter(
-                    id__in=scope["gateway_transaction_ids"]
-                ).order_by("id")
-            )
-            settlements = list(
-                BankSettlement.objects.filter(
-                    id__in=scope["bank_settlement_ids"]
-                ).order_by("id")
-            )
-            settlement_items = list(
-                BankSettlementItem.objects.filter(
-                    id__in=scope["bank_settlement_item_ids"]
+            id_chunk_size = max(1, int(_snapshot_module.RECONCILIATION_ID_CHUNK_SIZE))
+            bus_by_order: dict[str, BusinessTransaction] = {
+                txn.order_id: txn
+                for txn in _iter_chunked_by_ids(
+                    BusinessTransaction.objects,
+                    ids=scope["business_transaction_ids"],
+                    chunk_size=id_chunk_size,
                 )
-                .select_related("settlement", "gateway_transaction")
-                .order_by("id")
-            )
+            }
+            gw_by_order: dict[str, GatewayTransaction] = {}
+            gateway_transactions_by_id: dict[int, GatewayTransaction] = {}
+            for gw_txn in _iter_chunked_by_ids(
+                GatewayTransaction.objects,
+                ids=scope["gateway_transaction_ids"],
+                chunk_size=id_chunk_size,
+            ):
+                gw_by_order[gw_txn.order_id] = gw_txn
+                gateway_transactions_by_id[gw_txn.id] = gw_txn
 
-            bus_by_order = {txn.order_id: txn for txn in bus_txns}
-            gw_by_order = {txn.order_id: txn for txn in gw_txns}
+            settlements_by_id: dict[int, BankSettlement] = {
+                stl.id: stl
+                for stl in _iter_chunked_by_ids(
+                    BankSettlement.objects,
+                    ids=scope["bank_settlement_ids"],
+                    chunk_size=id_chunk_size,
+                )
+            }
+
             items_by_gateway: dict[int, list[BankSettlementItem]] = defaultdict(list)
             items_by_settlement: dict[int, list[BankSettlementItem]] = defaultdict(list)
-            for item in settlement_items:
+            for item in _iter_chunked_by_ids(
+                BankSettlementItem.objects,
+                ids=scope["bank_settlement_item_ids"],
+                chunk_size=id_chunk_size,
+            ):
                 items_by_gateway[item.gateway_transaction_id].append(item)
                 items_by_settlement[item.settlement_id].append(item)
 
+            # Settlement items from eligible bank batches can reference GatewayTransactions
+            # outside `scope["gateway_transaction_ids"]` (for example, from an ineligible batch).
+            # Preload those missing gateway rows in bounded chunks for `SETTLEMENT_GROSS`
+            # currency checks without adding them to `gw_by_order` or `snapshot_scope`.
+            missing_gateway_ids = sorted(
+                gw_id
+                for gw_id in items_by_gateway
+                if gw_id not in gateway_transactions_by_id
+            )
+            if missing_gateway_ids:
+                for gw_txn in _iter_chunked_by_ids(
+                    GatewayTransaction.objects,
+                    ids=missing_gateway_ids,
+                    chunk_size=id_chunk_size,
+                ):
+                    gateway_transactions_by_id[gw_txn.id] = gw_txn
+
             has_eligible_bank_batches = bool(scope["bank_batch_ids"])
-            results_to_create: list[ReconciliationResult] = []
+            bulk_size = max(1, int(RECONCILIATION_RESULT_BULK_SIZE))
+            results_buffer: list[ReconciliationResult] = []
+
+            def _flush_results_buffer() -> None:
+                if results_buffer:
+                    ReconciliationResult.objects.bulk_create(
+                        results_buffer,
+                        batch_size=bulk_size,
+                    )
+                    results_buffer.clear()
 
             for order_id in sorted(bus_by_order.keys() | gw_by_order.keys()):
                 gw_txn = gw_by_order.get(order_id)
                 gw_items = items_by_gateway.get(gw_txn.id, []) if gw_txn is not None else []
-                results_to_create.append(
+                results_buffer.append(
                     build_order_transaction_result(
                         run=run,
                         order_id=order_id,
@@ -243,21 +288,28 @@ def _execute_reconciliation_tier2(
                         has_partial_bank_import=snapshot.has_partial_bank_import,
                         has_partial_business_import=snapshot.has_partial_business_import,
                         has_partial_gateway_import=snapshot.has_partial_gateway_import,
+                        settlements_by_id=settlements_by_id,
                     )
                 )
+                if len(results_buffer) >= bulk_size:
+                    _flush_results_buffer()
 
-            for settlement in settlements:
+            for settlement in settlements_by_id.values():
                 stl_items = items_by_settlement.get(settlement.id, [])
-                results_to_create.append(
+                results_buffer.append(
                     build_settlement_gross_result(
                         run=run,
                         settlement=settlement,
                         items=stl_items,
                         partial_bank_batch_ids=snapshot.partial_bank_batch_ids,
+                        settlements_by_id=settlements_by_id,
+                        gateway_transactions_by_id=gateway_transactions_by_id,
                     )
                 )
+                if len(results_buffer) >= bulk_size:
+                    _flush_results_buffer()
 
-            ReconciliationResult.objects.bulk_create(results_to_create, batch_size=1000)
+            _flush_results_buffer()
 
             # Calculate counters directly from persisted ReconciliationResult rows inside Tier 2.
             persisted_counts = ReconciliationResult.objects.filter(

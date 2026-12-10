@@ -5,7 +5,6 @@ import json
 from dataclasses import dataclass
 
 from django.db import connection
-from django.db.models import Q
 
 from apps.imports.models import ImportBatch
 from apps.payments.models import (
@@ -18,6 +17,8 @@ from apps.reconciliation.exceptions import (
     EmptyReconciliationScopeError,
     ReconciliationIsolationError,
 )
+
+RECONCILIATION_ID_CHUNK_SIZE = 5000
 
 
 _NON_BANK_PARTIAL_SOURCE_LABELS = {
@@ -85,6 +86,50 @@ def compute_scope_hash(snapshot_scope: dict[str, list[int]]) -> str:
     return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
 
+def _fetch_chunked_ids(
+    model_class,
+    *,
+    filter_field: str,
+    lookup_ids: list[int],
+    chunk_size: int,
+) -> list[int]:
+    """Fetch primary keys matching `filter_field__in` in bounded chunks."""
+    if not lookup_ids:
+        return []
+    resolved_chunk_size = max(1, int(chunk_size))
+    collected: list[int] = []
+    filter_lookup = f"{filter_field}__in"
+    for start in range(0, len(lookup_ids), resolved_chunk_size):
+        chunk = lookup_ids[start : start + resolved_chunk_size]
+        collected.extend(
+            model_class.objects.filter(**{filter_lookup: chunk})
+            .order_by("id")
+            .values_list("id", flat=True)
+        )
+    return collected
+
+
+def _capture_payment_transaction_ids(
+    model_class: type[BusinessTransaction] | type[GatewayTransaction],
+    *,
+    batch_ids: list[int],
+    chunk_size: int,
+) -> list[int]:
+    """Collect batched IDs in bounded chunks plus unbatched (`import_batch_id__isnull=True`) IDs."""
+    collected = _fetch_chunked_ids(
+        model_class,
+        filter_field="import_batch_id",
+        lookup_ids=batch_ids,
+        chunk_size=chunk_size,
+    )
+    collected.extend(
+        model_class.objects.filter(import_batch_id__isnull=True)
+        .order_by("id")
+        .values_list("id", flat=True)
+    )
+    return sorted(collected)
+
+
 def capture_reconciliation_snapshot() -> ReconciliationSnapshot:
     """
     Capture all 7 eligible sorted source ID lists from the active database snapshot.
@@ -135,29 +180,32 @@ def capture_reconciliation_snapshot() -> ReconciliationSnapshot:
             target_partial_ids.add(batch_id)
             partial_import_warnings.append(_format_partial_import_warning(batch))
 
-    business_transaction_ids = list(
-        BusinessTransaction.objects.filter(
-            Q(import_batch_id__in=business_batch_ids) | Q(import_batch_id__isnull=True)
+    chunk_size = max(1, int(RECONCILIATION_ID_CHUNK_SIZE))
+    business_transaction_ids = _capture_payment_transaction_ids(
+        BusinessTransaction,
+        batch_ids=business_batch_ids,
+        chunk_size=chunk_size,
+    )
+    gateway_transaction_ids = _capture_payment_transaction_ids(
+        GatewayTransaction,
+        batch_ids=gateway_batch_ids,
+        chunk_size=chunk_size,
+    )
+    bank_settlement_ids = sorted(
+        _fetch_chunked_ids(
+            BankSettlement,
+            filter_field="import_batch_id",
+            lookup_ids=bank_batch_ids,
+            chunk_size=chunk_size,
         )
-        .order_by("id")
-        .values_list("id", flat=True)
     )
-    gateway_transaction_ids = list(
-        GatewayTransaction.objects.filter(
-            Q(import_batch_id__in=gateway_batch_ids) | Q(import_batch_id__isnull=True)
+    bank_settlement_item_ids = sorted(
+        _fetch_chunked_ids(
+            BankSettlementItem,
+            filter_field="settlement_id",
+            lookup_ids=bank_settlement_ids,
+            chunk_size=chunk_size,
         )
-        .order_by("id")
-        .values_list("id", flat=True)
-    )
-    bank_settlement_ids = list(
-        BankSettlement.objects.filter(import_batch_id__in=bank_batch_ids)
-        .order_by("id")
-        .values_list("id", flat=True)
-    )
-    bank_settlement_item_ids = list(
-        BankSettlementItem.objects.filter(settlement_id__in=bank_settlement_ids)
-        .order_by("id")
-        .values_list("id", flat=True)
     )
 
     if (

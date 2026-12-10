@@ -55,6 +55,7 @@ from apps.reconciliation.locking import (
 )
 from apps.reconciliation.matching import (
     NON_SUCCESS_SETTLEMENT_REASON,
+    _resolve_item_settlement,
     build_order_transaction_result,
     build_settlement_gross_result,
     evaluate_stage1,
@@ -1415,6 +1416,226 @@ class ReconciliationSnapshotAndHashTests(TransactionTestCase):
             [expected_bus_warn, expected_gw_warn, expected_bank_warn, expected_bus_warn_2],
         )
 
+    def test_snapshot_chunk_boundaries_4999_5000_5001_hash_and_id_equality(self) -> None:
+        """Snapshot captures identical sorted 7-list IDs and scope_hash across 4,999 / 5,000 / 5,001 chunks."""
+        from apps.reconciliation import snapshot as recon_snapshot
+
+        bus_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="snap_bus_chk.csv",
+            file_hash=hashlib.sha256(b"snap-bus-chk").hexdigest(),
+            total_records=2,
+            successful_records=2,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        gw_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="snap_gw_chk.csv",
+            file_hash=hashlib.sha256(b"snap-gw-chk").hexdigest(),
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        bank_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="snap_bank_chk.csv",
+            file_hash=hashlib.sha256(b"snap-bank-chk").hexdigest(),
+            total_records=5001,
+            successful_records=5001,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        b_batch_txn = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-CHK-B1",
+            order_id="ORD-CHK-B1",
+            amount=Decimal("10.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=bus_batch,
+            created_by=self.user,
+        )
+        b_unbatched = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-CHK-API",
+            order_id="ORD-CHK-API",
+            amount=Decimal("20.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=None,
+            created_by=self.user,
+        )
+        g_txn = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-CHK-1",
+            order_id="ORD-CHK-B1",
+            amount=Decimal("10.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=gw_batch,
+            created_by=self.user,
+        )
+        g_unbatched = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-CHK-API",
+            order_id="ORD-CHK-API",
+            amount=Decimal("20.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=None,
+            created_by=self.user,
+        )
+
+        def _seed_settlements(start_idx: int, end_idx: int) -> None:
+            objs = [
+                BankSettlement(
+                    settlement_reference=f"STL-BND-{idx}",
+                    settlement_date=date(2026, 11, 28),
+                    currency="INR",
+                    gross_amount=Decimal("10.00"),
+                    fee_amount=Decimal("0.00"),
+                    refund_amount=Decimal("0.00"),
+                    adjustment_amount=Decimal("0.00"),
+                    net_amount=Decimal("10.00"),
+                    import_batch=bank_batch,
+                    created_by=self.user,
+                )
+                for idx in range(start_idx, end_idx)
+            ]
+            created = BankSettlement.objects.bulk_create(objs, batch_size=5000)
+            if start_idx == 0:
+                BankSettlementItem.objects.create(
+                    settlement=created[0],
+                    gateway_transaction=g_txn,
+                    item_amount=Decimal("10.00"),
+                    row_number=2,
+                )
+
+        def _capture_with_count():
+            with CaptureQueriesContext(connection) as ctx:
+                with transaction.atomic():
+                    set_repeatable_read_isolation()
+                    snap = capture_reconciliation_snapshot()
+            item_in_queries = [
+                q["sql"]
+                for q in ctx
+                if q["sql"].lstrip().startswith("SELECT") and 'FROM "bank_settlement_items"' in q["sql"]
+            ]
+            return snap, len(item_in_queries)
+
+        # 4,999 settlements -> 1 settlement_id__in query
+        _seed_settlements(0, 4999)
+        snap_4999, item_q_4999 = _capture_with_count()
+        self.assertEqual(item_q_4999, 1)
+        self.assertEqual(len(snap_4999.snapshot_scope["bank_settlement_ids"]), 4999)
+        self.assertEqual(
+            snap_4999.snapshot_scope["business_transaction_ids"],
+            sorted([b_batch_txn.id, b_unbatched.id]),
+        )
+        self.assertEqual(
+            snap_4999.snapshot_scope["gateway_transaction_ids"],
+            sorted([g_txn.id, g_unbatched.id]),
+        )
+
+        # 5,000 settlements -> 1 settlement_id__in query
+        _seed_settlements(4999, 5000)
+        snap_5000, item_q_5000 = _capture_with_count()
+        self.assertEqual(item_q_5000, 1)
+        self.assertEqual(len(snap_5000.snapshot_scope["bank_settlement_ids"]), 5000)
+
+        # 5,001 settlements -> 2 settlement_id__in queries; bit-identical 7 lists & hash vs unchunked (10000)
+        _seed_settlements(5000, 5001)
+        snap_5001, item_q_5001 = _capture_with_count()
+        self.assertEqual(item_q_5001, 2)
+        self.assertEqual(len(snap_5001.snapshot_scope["bank_settlement_ids"]), 5001)
+
+        with patch.object(recon_snapshot, "RECONCILIATION_ID_CHUNK_SIZE", 10000):
+            snap_10k, item_q_10k = _capture_with_count()
+        self.assertEqual(item_q_10k, 1)
+        self.assertEqual(snap_5001.snapshot_scope, snap_10k.snapshot_scope)
+        self.assertEqual(snap_5001.scope_hash, snap_10k.scope_hash)
+        expected_db_stl_ids = list(BankSettlement.objects.order_by("id").values_list("id", flat=True))
+        self.assertEqual(snap_5001.snapshot_scope["bank_settlement_ids"], expected_db_stl_ids)
+
+    def test_snapshot_handles_more_than_65535_ids(self) -> None:
+        """Snapshot handles >65,535 settlement IDs in bounded chunks without bind-parameter overflow."""
+        bank_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="snap_65540_bank.csv",
+            file_hash=hashlib.sha256(b"snap-65540-bank").hexdigest(),
+            total_records=65540,
+            successful_records=65540,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        gw_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="snap_65540_gw.csv",
+            file_hash=hashlib.sha256(b"snap-65540-gw").hexdigest(),
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        gw = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-65540-1",
+            order_id="ORD-65540-1",
+            amount=Decimal("10.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=gw_batch,
+            created_by=self.user,
+        )
+        created_stls = BankSettlement.objects.bulk_create(
+            [
+                BankSettlement(
+                    settlement_reference=f"STL-65K-{idx}",
+                    settlement_date=date(2026, 11, 28),
+                    currency="INR",
+                    gross_amount=Decimal("10.00"),
+                    fee_amount=Decimal("0.00"),
+                    refund_amount=Decimal("0.00"),
+                    adjustment_amount=Decimal("0.00"),
+                    net_amount=Decimal("10.00"),
+                    import_batch=bank_batch,
+                    created_by=self.user,
+                )
+                for idx in range(65540)
+            ],
+            batch_size=5000,
+        )
+        item_last = BankSettlementItem.objects.create(
+            settlement=created_stls[-1],
+            gateway_transaction=gw,
+            item_amount=Decimal("10.00"),
+            row_number=2,
+        )
+
+        with CaptureQueriesContext(connection) as ctx:
+            with transaction.atomic():
+                set_repeatable_read_isolation()
+                snap = capture_reconciliation_snapshot()
+
+        item_queries = [
+            q["sql"]
+            for q in ctx
+            if q["sql"].lstrip().startswith("SELECT") and 'FROM "bank_settlement_items"' in q["sql"]
+        ]
+        self.assertEqual(len(item_queries), 14)  # ceil(65540 / 5000)
+        expected_ids = sorted(stl.id for stl in created_stls)
+        self.assertEqual(len(snap.snapshot_scope["bank_settlement_ids"]), 65540)
+        self.assertEqual(snap.snapshot_scope["bank_settlement_ids"], expected_ids)
+        self.assertEqual(snap.snapshot_scope["bank_settlement_item_ids"], [item_last.id])
+        self.assertEqual(snap.scope_hash, compute_scope_hash(snap.snapshot_scope))
+
 
 class ReconciliationMatchingEngineTests(TestCase):
     """Verify Stage 1, Stage 2, Settlement Gross, difference precedence, warnings, and overflow checks."""
@@ -1836,6 +2057,177 @@ class ReconciliationMatchingEngineTests(TestCase):
             )
             self.assertEqual(len(reasons_x), 1)
             self.assertNotIn("incomplete", reasons_x[0])
+
+    def test_perf06_dictionary_lookup_and_standalone_fallback_compatibility(self) -> None:
+        """PERF-06 dict lookups avoid lazy queries while preserving standalone ORM fallback & accuracy."""
+        stl_inr = self._stl("P6-INR", currency="INR", gross="100.00")
+        stl_usd = self._stl("P6-USD", currency="USD", gross="50.00")
+        gw_inr = self._gw("P6-1", amount="150.00", currency="INR", status="SUCCESS")
+        gw_usd = self._gw("P6-2", amount="50.00", currency="USD", status="SUCCESS")
+
+        i1_raw = BankSettlementItem.objects.create(
+            settlement=stl_inr,
+            gateway_transaction=gw_inr,
+            item_amount=Decimal("100.00"),
+            row_number=2,
+        )
+        i2_raw = BankSettlementItem.objects.create(
+            settlement=stl_usd,
+            gateway_transaction=gw_inr,
+            item_amount=Decimal("50.00"),
+            row_number=2,
+        )
+        i3_raw = BankSettlementItem.objects.create(
+            settlement=stl_inr,
+            gateway_transaction=gw_usd,
+            item_amount=Decimal("40.00"),
+            row_number=3,
+        )
+
+        # Fetch fresh BankSettlementItem instances WITHOUT preloaded FKs to prove 0 lazy SELECTs with maps
+        i1 = BankSettlementItem.objects.get(pk=i1_raw.pk)
+        i2 = BankSettlementItem.objects.get(pk=i2_raw.pk)
+        i3 = BankSettlementItem.objects.get(pk=i3_raw.pk)
+
+        settlements_by_id = {stl_inr.id: stl_inr, stl_usd.id: stl_usd}
+        gateway_txns_by_id = {gw_inr.id: gw_inr, gw_usd.id: gw_usd}
+
+        # Dictionary path: 0 DB queries for mixed INR/USD settlements & cross-currency settlement gross
+        with self.assertNumQueries(0):
+            ord_mix = build_order_transaction_result(
+                run=self.run,
+                order_id=gw_inr.order_id,
+                bus_txn=None,
+                gw_txn=gw_inr,
+                items=[i1, i2],
+                has_eligible_bank_batches=True,
+                has_partial_bank_import=False,
+                settlements_by_id=settlements_by_id,
+            )
+            ord_cross = build_order_transaction_result(
+                run=self.run,
+                order_id=gw_usd.order_id,
+                bus_txn=None,
+                gw_txn=gw_usd,
+                items=[i3],
+                has_eligible_bank_batches=True,
+                has_partial_bank_import=False,
+                settlements_by_id=settlements_by_id,
+            )
+            gross_mix = build_settlement_gross_result(
+                run=self.run,
+                settlement=stl_inr,
+                items=[i1, i3],
+                partial_bank_batch_ids=frozenset(),
+                settlements_by_id=settlements_by_id,
+                gateway_transactions_by_id=gateway_txns_by_id,
+            )
+            gross_usd = build_settlement_gross_result(
+                run=self.run,
+                settlement=stl_usd,
+                items=[i2],
+                partial_bank_batch_ids=frozenset(),
+                settlements_by_id=settlements_by_id,
+                gateway_transactions_by_id=gateway_txns_by_id,
+            )
+
+        self.assertEqual(
+            ord_mix.settlement_match_status,
+            ReconciliationResult.SettlementMatchStatus.SETTLEMENT_CURRENCY_MISMATCH,
+        )
+        self.assertEqual(
+            ord_cross.settlement_match_status,
+            ReconciliationResult.SettlementMatchStatus.SETTLEMENT_CURRENCY_MISMATCH,
+        )
+        self.assertEqual(
+            gross_mix.settlement_match_status,
+            ReconciliationResult.SettlementMatchStatus.SETTLEMENT_CURRENCY_MISMATCH,
+        )
+        self.assertIn(f"{gw_usd.gateway_transaction_id} (USD)", " ".join(gross_mix.mismatch_reasons))
+        self.assertIn(f"{gw_inr.gateway_transaction_id} (INR)", " ".join(gross_usd.mismatch_reasons))
+
+        # Standalone fallback path (no dicts passed) matches dictionary results identically
+        i1_fb = BankSettlementItem.objects.get(pk=i1_raw.pk)
+        i2_fb = BankSettlementItem.objects.get(pk=i2_raw.pk)
+        i3_fb = BankSettlementItem.objects.get(pk=i3_raw.pk)
+
+        ord_mix_fb = build_order_transaction_result(
+            run=self.run,
+            order_id=gw_inr.order_id,
+            bus_txn=None,
+            gw_txn=gw_inr,
+            items=[i1_fb, i2_fb],
+            has_eligible_bank_batches=True,
+            has_partial_bank_import=False,
+        )
+        gross_mix_fb = build_settlement_gross_result(
+            run=self.run,
+            settlement=stl_inr,
+            items=[i1_fb, i3_fb],
+            partial_bank_batch_ids=frozenset(),
+        )
+        self.assertEqual(ord_mix_fb.settlement_match_status, ord_mix.settlement_match_status)
+        self.assertEqual(ord_mix_fb.mismatch_reasons, ord_mix.mismatch_reasons)
+        self.assertEqual(gross_mix_fb.settlement_match_status, gross_mix.settlement_match_status)
+        self.assertEqual(gross_mix_fb.mismatch_reasons, gross_mix.mismatch_reasons)
+
+    def test_perf06_resolve_item_settlement_dict_fallback_and_missing_guard(self) -> None:
+        """_resolve_item_settlement supports None fallback, hits complete dicts in 0 queries, and fails fast on missing keys."""
+        stl_inr = self._stl("P6-STL-ONLY", currency="INR", gross="100.00")
+        gw_inr = self._gw("P6-STL-ONLY", amount="100.00", currency="INR", status="SUCCESS")
+        item_raw = BankSettlementItem.objects.create(
+            settlement=stl_inr,
+            gateway_transaction=gw_inr,
+            item_amount=Decimal("100.00"),
+            row_number=2,
+        )
+
+        # 1. None dictionary preserves standalone ORM relationship fallback
+        item_fb = BankSettlementItem.objects.get(pk=item_raw.pk)
+        self.assertEqual(item_fb._state.fields_cache, {})
+        with self.assertNumQueries(1):
+            resolved_fb = _resolve_item_settlement(item_fb, None)
+        self.assertEqual(resolved_fb, stl_inr)
+
+        # 2. Complete dictionary returns the mapped object with zero DB queries
+        item_dict = BankSettlementItem.objects.get(pk=item_raw.pk)
+        self.assertEqual(item_dict._state.fields_cache, {})
+        settlement_map = {stl_inr.id: stl_inr}
+        with self.assertNumQueries(0):
+            resolved_dict = _resolve_item_settlement(item_dict, settlement_map)
+            stage2_status, _, _, _, _, _ = evaluate_stage2(
+                gw_inr,
+                [item_dict],
+                has_eligible_bank_batches=True,
+                has_partial_bank_import=False,
+                settlements_by_id=settlement_map,
+            )
+        self.assertIs(resolved_dict, stl_inr)
+        self.assertEqual(
+            stage2_status,
+            ReconciliationResult.SettlementMatchStatus.INCLUDED,
+        )
+
+        # 3. Incomplete dictionary raises ReconciliationError with settlement & item IDs and 0 DB queries
+        item_missing = BankSettlementItem.objects.get(pk=item_raw.pk)
+        self.assertEqual(item_missing._state.fields_cache, {})
+        with self.assertNumQueries(0):
+            with self.assertRaises(ReconciliationError) as direct_err:
+                _resolve_item_settlement(item_missing, {})
+        self.assertIn(str(stl_inr.id), str(direct_err.exception))
+        self.assertIn(str(item_missing.id), str(direct_err.exception))
+
+        with self.assertNumQueries(0):
+            with self.assertRaises(ReconciliationError) as stage2_err:
+                evaluate_stage2(
+                    gw_inr,
+                    [item_missing],
+                    has_eligible_bank_batches=True,
+                    has_partial_bank_import=False,
+                    settlements_by_id={},
+                )
+        self.assertIn(str(stl_inr.id), str(stage2_err.exception))
+        self.assertIn(str(item_missing.id), str(stage2_err.exception))
 
 
 class ReconciliationServiceIntegrationAndConcurrencyTests(TransactionTestCase):
@@ -2816,6 +3208,592 @@ class ReconciliationServiceIntegrationAndConcurrencyTests(TransactionTestCase):
         self.assertFalse(ok_res.has_partial_bank_import_warning)
         self.assertEqual(ok_res.mismatch_reasons, [])
 
+    def test_perf04_large_result_batch_chunking_and_second_chunk_rollback(self) -> None:
+        """PERF-04 flushes <=1,000 results per chunk, handles INR/USD gross/mismatch, and rolls back on later-chunk error."""
+        from apps.reconciliation import services as recon_services
+
+        bus_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="p4_bus.csv",
+            file_hash=hashlib.sha256(b"p4-bus").hexdigest(),
+            total_records=1505,
+            successful_records=1505,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        gw_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="p4_gw.csv",
+            file_hash=hashlib.sha256(b"p4-gw").hexdigest(),
+            total_records=1505,
+            successful_records=1505,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        bank_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="p4_bank.csv",
+            file_hash=hashlib.sha256(b"p4-bank").hexdigest(),
+            total_records=2,
+            successful_records=2,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+
+        # Seed 1,505 matched/mismatched INR + USD orders plus 2 BankSettlements -> 1,507 results (>1,000)
+        bus_objs = []
+        gw_objs = []
+        for idx in range(1505):
+            currency = "USD" if idx % 5 == 0 else "INR"
+            order_id = f"ORD-P4-{idx:04d}"
+            bus_objs.append(
+                BusinessTransaction(
+                    business_transaction_id=f"BUS-P4-{idx:04d}",
+                    order_id=order_id,
+                    amount=Decimal("100.00"),
+                    currency=currency,
+                    payment_status="SUCCESS",
+                    transaction_date=self.dt,
+                    import_batch=bus_batch,
+                    created_by=self.user,
+                )
+            )
+            gw_objs.append(
+                GatewayTransaction(
+                    gateway_transaction_id=f"GW-P4-{idx:04d}",
+                    order_id=order_id,
+                    amount=Decimal("100.00") if idx > 0 else Decimal("90.00"),
+                    currency=currency,
+                    payment_status="SUCCESS",
+                    transaction_date=self.dt,
+                    import_batch=gw_batch,
+                    created_by=self.user,
+                )
+            )
+        BusinessTransaction.objects.bulk_create(bus_objs, batch_size=5000)
+        created_gws = GatewayTransaction.objects.bulk_create(gw_objs, batch_size=5000)
+
+        stl_inr = BankSettlement.objects.create(
+            settlement_reference="STL-P4-INR",
+            settlement_date=date(2026, 11, 28),
+            currency="INR",
+            gross_amount=Decimal("100.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("100.00"),
+            import_batch=bank_batch,
+            created_by=self.user,
+        )
+        stl_usd = BankSettlement.objects.create(
+            settlement_reference="STL-P4-USD",
+            settlement_date=date(2026, 11, 28),
+            currency="USD",
+            gross_amount=Decimal("100.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("100.00"),
+            import_batch=bank_batch,
+            created_by=self.user,
+        )
+        BankSettlementItem.objects.create(
+            settlement=stl_inr,
+            gateway_transaction=created_gws[1],  # INR
+            item_amount=Decimal("100.00"),
+            row_number=2,
+        )
+        BankSettlementItem.objects.create(
+            settlement=stl_usd,
+            gateway_transaction=created_gws[0],  # USD
+            item_amount=Decimal("90.00"),
+            row_number=2,
+        )
+
+        # Compare genuine chunked flushes & verify chunk sizes <= 1,000 + deterministic ordering
+        flush_sizes: list[int] = []
+        orig_bulk_create = ReconciliationResult.objects.bulk_create
+
+        def recording_bulk_create(objs, **kwargs):
+            flush_sizes.append(len(objs))
+            return orig_bulk_create(objs, **kwargs)
+
+        with CaptureQueriesContext(connection) as tier2_ctx:
+            with patch("apps.reconciliation.services.ReconciliationResult.objects.bulk_create", side_effect=recording_bulk_create):
+                run1 = trigger_reconciliation(user=self.user)
+
+        self.assertEqual(run1.run_status, ReconciliationRun.RunStatus.COMPLETED)
+        self.assertEqual(flush_sizes, [1000, 507])
+        self.assertLessEqual(max(flush_sizes), recon_services.RECONCILIATION_RESULT_BULK_SIZE)
+        self.assertEqual(run1.total_records, 1507)
+        # PERF-06: NO JOINs on bank_settlement_items inside Tier 2 (Tier 2 selects item_amount once)
+        stl_item_queries = [
+            q["sql"]
+            for q in tier2_ctx
+            if q["sql"].lstrip().startswith("SELECT")
+            and 'FROM "bank_settlement_items"' in q["sql"]
+            and '"bank_settlement_items"."item_amount"' in q["sql"]
+        ]
+        self.assertEqual(len(stl_item_queries), 1)
+        self.assertNotIn("JOIN", stl_item_queries[0])
+
+        # Add one more order so scope changes, then succeed chunk 1 genuinely and fail chunk 2!
+        BusinessTransaction.objects.create(
+            business_transaction_id="BUS-P4-EXTRA",
+            order_id="ORD-P4-EXTRA",
+            amount=Decimal("50.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=None,
+            created_by=self.user,
+        )
+
+        chunk_calls = {"count": 0, "first_chunk_persisted_in_tx": 0}
+
+        def fail_on_second_chunk(objs, **kwargs):
+            chunk_calls["count"] += 1
+            if chunk_calls["count"] == 1:
+                created = orig_bulk_create(objs, **kwargs)
+                chunk_calls["first_chunk_persisted_in_tx"] = ReconciliationResult.objects.filter(
+                    reconciliation_run_id=objs[0].reconciliation_run_id
+                ).count()
+                return created
+            raise OperationalError("simulated second result chunk failure")
+
+        with patch("apps.reconciliation.services.ReconciliationResult.objects.bulk_create", side_effect=fail_on_second_chunk):
+            with self.assertRaises(OperationalError):
+                trigger_reconciliation(user=self.user)
+
+        self.assertEqual(chunk_calls["count"], 2)
+        self.assertEqual(chunk_calls["first_chunk_persisted_in_tx"], 1000)
+
+        failed_run = ReconciliationRun.objects.order_by("-id").first()
+        self.assertEqual(failed_run.run_status, ReconciliationRun.RunStatus.FAILED)
+        self.assertIn("OperationalError", failed_run.error_message)
+        self.assertEqual(failed_run.results.count(), 0)
+        self.assertEqual(_count_held_reconciliation_advisory_locks(connection), 0)
+
+        # Historical Run 1 remains intact
+        run1.refresh_from_db()
+        self.assertEqual(run1.results.count(), 1507)
+
+        # Retry after chunk failure succeeds cleanly with confirm_rerun=False
+        retry_run = trigger_reconciliation(user=self.user, confirm_rerun=False)
+        self.assertEqual(retry_run.run_status, ReconciliationRun.RunStatus.COMPLETED)
+        self.assertFalse(retry_run.is_rerun)
+        self.assertEqual(retry_run.total_records, 1508)
+        self.assertEqual(retry_run.results.count(), 1508)
+
+    def test_perf06_tier2_loads_out_of_snapshot_item_gateway_transactions(self) -> None:
+        """
+        PERF-06 regression test: Tier 2 preloads settlement-item GatewayTransactions
+        outside snapshot_scope['gateway_transaction_ids'] in bounded ascending chunks
+        and rejects incomplete lookup dicts without silent ORM fallback.
+        """
+        from apps.reconciliation import snapshot as recon_snapshot
+
+        gw_elig_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="p6_elig_gw.csv",
+            file_hash=hashlib.sha256(b"p6-elig-gw").hexdigest(),
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        gw_ineligible_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="p6_inelig_gw.csv",
+            file_hash=hashlib.sha256(b"p6-inelig-gw").hexdigest(),
+            total_records=3,
+            successful_records=0,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+        )
+        bank_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="p6_bank.csv",
+            file_hash=hashlib.sha256(b"p6-bank").hexdigest(),
+            total_records=1,
+            successful_records=1,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+
+        gw_elig_inr = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-P6OOS-ELIG",
+            order_id="ORD-P6OOS-ELIG",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=gw_elig_batch,
+            created_by=self.user,
+        )
+        gw_oos_inr_1 = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-P6OOS-INR-1",
+            order_id="ORD-P6OOS-INR-1",
+            amount=Decimal("50.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=gw_ineligible_batch,
+            created_by=self.user,
+        )
+        gw_oos_inr_2 = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-P6OOS-INR-2",
+            order_id="ORD-P6OOS-INR-2",
+            amount=Decimal("50.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=gw_ineligible_batch,
+            created_by=self.user,
+        )
+        gw_oos_usd = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-P6OOS-USD",
+            order_id="ORD-P6OOS-USD",
+            amount=Decimal("50.00"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=self.dt,
+            import_batch=gw_ineligible_batch,
+            created_by=self.user,
+        )
+
+        stl_inr = BankSettlement.objects.create(
+            settlement_reference="STL-P6OOS-INR",
+            settlement_date=date(2026, 11, 28),
+            currency="INR",
+            gross_amount=Decimal("250.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("250.00"),
+            import_batch=bank_batch,
+            created_by=self.user,
+        )
+        BankSettlementItem.objects.create(
+            settlement=stl_inr,
+            gateway_transaction=gw_elig_inr,
+            item_amount=Decimal("100.00"),
+            row_number=2,
+        )
+        BankSettlementItem.objects.create(
+            settlement=stl_inr,
+            gateway_transaction=gw_oos_inr_1,
+            item_amount=Decimal("50.00"),
+            row_number=3,
+        )
+        BankSettlementItem.objects.create(
+            settlement=stl_inr,
+            gateway_transaction=gw_oos_inr_2,
+            item_amount=Decimal("50.00"),
+            row_number=4,
+        )
+        item_oos_usd_raw = BankSettlementItem.objects.create(
+            settlement=stl_inr,
+            gateway_transaction=gw_oos_usd,
+            item_amount=Decimal("50.00"),
+            row_number=5,
+        )
+
+        captured_state: dict[str, object] = {"gross_query_counts": []}
+
+        def inspect_gross_builder(**kwargs):
+            captured_state["settlements_by_id"] = dict(kwargs["settlements_by_id"])
+            captured_state["gateway_transactions_by_id"] = dict(
+                kwargs["gateway_transactions_by_id"]
+            )
+            captured_state["item_caches"] = [
+                dict(item._state.fields_cache) for item in kwargs["items"]
+            ]
+            with CaptureQueriesContext(connection) as gross_ctx:
+                result = build_settlement_gross_result(**kwargs)
+            captured_state["gross_query_counts"].append(len(gross_ctx))
+            return result
+
+        # Use chunk size 2 so the 3 out-of-snapshot gateway IDs also exercise chunking.
+        with patch.object(recon_snapshot, "RECONCILIATION_ID_CHUNK_SIZE", 2):
+            with patch(
+                "apps.reconciliation.services.build_settlement_gross_result",
+                side_effect=inspect_gross_builder,
+            ):
+                with CaptureQueriesContext(connection) as run_ctx:
+                    run = trigger_reconciliation(user=self.user)
+
+        self.assertEqual(run.run_status, ReconciliationRun.RunStatus.COMPLETED)
+        self.assertEqual(run.snapshot_scope["gateway_transaction_ids"], [gw_elig_inr.id])
+        self.assertIn(item_oos_usd_raw.id, run.snapshot_scope["bank_settlement_item_ids"])
+        for oos_gw in (gw_oos_inr_1, gw_oos_inr_2, gw_oos_usd):
+            self.assertNotIn(oos_gw.id, run.snapshot_scope["gateway_transaction_ids"])
+            self.assertFalse(
+                run.results.filter(
+                    record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+                    order_id=oos_gw.order_id,
+                ).exists()
+            )
+
+        # Every settlement item was loaded without preloaded FK caches and matched with 0 SQL queries.
+        self.assertEqual(captured_state["gross_query_counts"], [0])
+        self.assertEqual(len(captured_state["item_caches"]), 4)
+        for fields_cache in captured_state["item_caches"]:
+            self.assertEqual(fields_cache, {})
+
+        captured_stl_by_id = captured_state["settlements_by_id"]
+        captured_gw_by_id = captured_state["gateway_transactions_by_id"]
+        self.assertEqual(
+            set(captured_gw_by_id.keys()),
+            {gw_elig_inr.id, gw_oos_inr_1.id, gw_oos_inr_2.id, gw_oos_usd.id},
+        )
+
+        # Tier 2 loaded settlement items without JOINs and missing gateway rows in bounded chunks.
+        stl_item_selects = [
+            q["sql"]
+            for q in run_ctx
+            if q["sql"].lstrip().startswith("SELECT")
+            and 'FROM "bank_settlement_items"' in q["sql"]
+            and '"bank_settlement_items"."item_amount"' in q["sql"]
+        ]
+        self.assertEqual(len(stl_item_selects), 2)  # 4 settlement items across chunk_size=2
+        for sql in stl_item_selects:
+            self.assertNotIn("JOIN", sql)
+
+        gw_tier2_selects = [
+            q["sql"]
+            for q in run_ctx
+            if q["sql"].lstrip().startswith("SELECT")
+            and 'FROM "gateway_transactions"' in q["sql"]
+            and '"gateway_transactions"."gateway_transaction_id"' in q["sql"]
+        ]
+        self.assertEqual(len(gw_tier2_selects), 3)  # 1 eligible chunk + 2 missing chunks (sizes 2, 1)
+        for sql in gw_tier2_selects:
+            self.assertIn('ORDER BY "gateway_transactions"."id" ASC', sql)
+
+        gross_res = run.results.get(
+            record_type=ReconciliationResult.RecordType.SETTLEMENT_GROSS,
+            bank_settlement=stl_inr,
+        )
+        self.assertEqual(
+            gross_res.settlement_match_status,
+            ReconciliationResult.SettlementMatchStatus.SETTLEMENT_CURRENCY_MISMATCH,
+        )
+        self.assertIn(
+            f"{gw_oos_usd.gateway_transaction_id} (USD)",
+            " ".join(gross_res.mismatch_reasons),
+        )
+
+        # Fresh unloaded items + populated lookup dicts execute matching with 0 DB queries.
+        fresh_items = list(
+            BankSettlementItem.objects.filter(settlement=stl_inr).order_by("id")
+        )
+        for fresh_item in fresh_items:
+            self.assertEqual(fresh_item._state.fields_cache, {})
+
+        with self.assertNumQueries(0):
+            direct_gross = build_settlement_gross_result(
+                run=run,
+                settlement=stl_inr,
+                items=fresh_items,
+                partial_bank_batch_ids=frozenset(),
+                settlements_by_id=captured_stl_by_id,
+                gateway_transactions_by_id=captured_gw_by_id,
+            )
+        self.assertEqual(
+            direct_gross.settlement_match_status,
+            ReconciliationResult.SettlementMatchStatus.SETTLEMENT_CURRENCY_MISMATCH,
+        )
+        self.assertIn(
+            f"{gw_oos_usd.gateway_transaction_id} (USD)",
+            " ".join(direct_gross.mismatch_reasons),
+        )
+
+        # Incomplete dictionary raises ReconciliationError immediately with 0 ORM fallback queries.
+        incomplete_gw_by_id = {
+            gw_id: gw_obj
+            for gw_id, gw_obj in captured_gw_by_id.items()
+            if gw_id != gw_oos_usd.id
+        }
+        with self.assertNumQueries(0):
+            with self.assertRaises(ReconciliationError) as missing_err:
+                build_settlement_gross_result(
+                    run=run,
+                    settlement=stl_inr,
+                    items=fresh_items,
+                    partial_bank_batch_ids=frozenset(),
+                    settlements_by_id=captured_stl_by_id,
+                    gateway_transactions_by_id=incomplete_gw_by_id,
+                )
+        self.assertIn(str(gw_oos_usd.id), str(missing_err.exception))
+        self.assertIn(str(item_oos_usd_raw.id), str(missing_err.exception))
+        self.assertIn(str(stl_inr.id), str(missing_err.exception))
+
+    def test_tier2_handles_more_than_65535_snapshot_ids(self) -> None:
+        """Tier 2 processes >65,535 BusinessTransaction IDs in bounded chunks without bind limits."""
+        bus_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="t2_65k_bus.csv",
+            file_hash=hashlib.sha256(b"t2-65k-bus").hexdigest(),
+            total_records=65540,
+            successful_records=65540,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        BusinessTransaction.objects.bulk_create(
+            [
+                BusinessTransaction(
+                    business_transaction_id=f"BUS-T2K-{idx}",
+                    order_id=f"ORD-T2K-{idx}",
+                    amount=Decimal("10.00"),
+                    currency="USD" if idx % 2 == 0 else "INR",
+                    payment_status="SUCCESS",
+                    transaction_date=self.dt,
+                    import_batch=bus_batch,
+                    created_by=self.user,
+                )
+                for idx in range(65540)
+            ],
+            batch_size=5000,
+        )
+
+        with CaptureQueriesContext(connection) as ctx:
+            run = trigger_reconciliation(user=self.user)
+
+        self.assertEqual(run.run_status, ReconciliationRun.RunStatus.COMPLETED)
+        self.assertEqual(run.total_records, 65540)
+        self.assertEqual(run.mismatched_count, 65540)
+        bus_selects = [
+            q["sql"]
+            for q in ctx
+            if q["sql"].lstrip().startswith("SELECT")
+            and 'FROM "business_transactions"' in q["sql"]
+            and "ORDER BY" in q["sql"]
+            and '"business_transactions"."order_id"' in q["sql"]
+        ]
+        # ceil(65540 / 5000) == 14 bounded Tier 2 chunked queries
+        self.assertEqual(len(bus_selects), 14)
+
+    def test_tier2_chunk_boundary_equivalence_and_historical_immutability(self) -> None:
+        """Chunked Tier 2 ID fetches produce identical results to unchunked while preserving history."""
+        from apps.reconciliation import snapshot as recon_snapshot
+
+        bus_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            file_name="equiv_bus.csv",
+            file_hash=hashlib.sha256(b"equiv-bus").hexdigest(),
+            total_records=6,
+            successful_records=6,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        gw_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.GATEWAY,
+            file_name="equiv_gw.csv",
+            file_hash=hashlib.sha256(b"equiv-gw").hexdigest(),
+            total_records=6,
+            successful_records=6,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+        bank_batch = ImportBatch.objects.create(
+            uploaded_by=self.user,
+            source_type=ImportBatch.SourceType.BANK,
+            file_name="equiv_bank.csv",
+            file_hash=hashlib.sha256(b"equiv-bank").hexdigest(),
+            total_records=6,
+            successful_records=6,
+            failed_records=0,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+        )
+
+        bus_objs = []
+        gw_objs = []
+        for idx in range(6):
+            currency = "USD" if idx % 2 else "INR"
+            bus_objs.append(
+                BusinessTransaction(
+                    business_transaction_id=f"BUS-EQ-{idx}",
+                    order_id=f"ORD-EQ-{idx}",
+                    amount=Decimal("100.00"),
+                    currency=currency,
+                    payment_status="SUCCESS",
+                    transaction_date=self.dt,
+                    import_batch=bus_batch,
+                    created_by=self.user,
+                )
+            )
+            gw_objs.append(
+                GatewayTransaction(
+                    gateway_transaction_id=f"GW-EQ-{idx}",
+                    order_id=f"ORD-EQ-{idx}",
+                    amount=Decimal("100.00") if idx != 3 else Decimal("85.00"),
+                    currency=currency,
+                    payment_status="SUCCESS",
+                    transaction_date=self.dt,
+                    import_batch=gw_batch,
+                    created_by=self.user,
+                )
+            )
+        BusinessTransaction.objects.bulk_create(bus_objs)
+        created_gws = GatewayTransaction.objects.bulk_create(gw_objs)
+
+        stl = BankSettlement.objects.create(
+            settlement_reference="STL-EQ-1",
+            settlement_date=date(2026, 11, 28),
+            currency="INR",
+            gross_amount=Decimal("300.00"),
+            fee_amount=Decimal("0.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("300.00"),
+            import_batch=bank_batch,
+            created_by=self.user,
+        )
+        for row_idx, gw_obj in enumerate(created_gws, start=2):
+            BankSettlementItem.objects.create(
+                settlement=stl,
+                gateway_transaction=gw_obj,
+                item_amount=Decimal("50.00"),
+                row_number=row_idx,
+            )
+
+        with patch.object(recon_snapshot, "RECONCILIATION_ID_CHUNK_SIZE", 5):
+            run_chunk5 = trigger_reconciliation(user=self.user, confirm_rerun=False)
+
+        with patch.object(recon_snapshot, "RECONCILIATION_ID_CHUNK_SIZE", 5000):
+            run_unchunked = trigger_reconciliation(user=self.user, confirm_rerun=True)
+
+        self.assertEqual(run_chunk5.scope_hash, run_unchunked.scope_hash)
+        self.assertEqual(run_chunk5.snapshot_scope, run_unchunked.snapshot_scope)
+        self.assertEqual(run_chunk5.total_records, run_unchunked.total_records)
+        self.assertEqual(run_chunk5.matched_count, run_unchunked.matched_count)
+        self.assertEqual(run_chunk5.mismatched_count, run_unchunked.mismatched_count)
+
+        def _normalized_rows(run_obj: ReconciliationRun):
+            return list(
+                run_obj.results.order_by("id").values_list(
+                    "record_type",
+                    "order_id",
+                    "payment_match_status",
+                    "settlement_match_status",
+                    "review_status",
+                    "amount_difference",
+                    "mismatch_reasons",
+                )
+            )
+
+        self.assertEqual(_normalized_rows(run_chunk5), _normalized_rows(run_unchunked))
+
 
 def _create_phase6_users():
     """Create standard ADMIN and FINANCE test users alongside tokens."""
@@ -3186,6 +4164,16 @@ class Step3CarriedForwardTests(TransactionTestCase):
         self.assertEqual(len(res_gross_detail_2.data["settlement_items"]), 4)
 
         self.assertEqual(len(tier2_1_queries), len(tier2_2_queries))
+        for tier2_ctx in (tier2_1_queries, tier2_2_queries):
+            stl_item_sqls = [
+                q["sql"]
+                for q in tier2_ctx
+                if q["sql"].lstrip().startswith("SELECT")
+                and 'FROM "bank_settlement_items"' in q["sql"]
+                and '"bank_settlement_items"."item_amount"' in q["sql"]
+            ]
+            self.assertEqual(len(stl_item_sqls), 1)
+            self.assertNotIn("JOIN", stl_item_sqls[0])
         self.assertLessEqual(len(list_1_queries), 3)
         self.assertLessEqual(len(ord_detail_1_queries), 3)
         self.assertLessEqual(len(gross_detail_1_queries), 3)

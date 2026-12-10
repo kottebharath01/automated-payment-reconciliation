@@ -142,12 +142,45 @@ def evaluate_stage1(
     return Status.MATCHED, diff, reasons
 
 
+def _resolve_item_settlement(
+    item: BankSettlementItem,
+    settlements_by_id: dict[int, BankSettlement] | None,
+) -> BankSettlement:
+    """Resolve an item's BankSettlement from preloaded Tier 2 dict or ORM fallback."""
+    if settlements_by_id is None:
+        return item.settlement
+    resolved = settlements_by_id.get(item.settlement_id)
+    if resolved is None:
+        raise ReconciliationError(
+            f"Missing preloaded BankSettlement #{item.settlement_id} "
+            f"for settlement item #{item.id}."
+        )
+    return resolved
+
+
+def _resolve_item_gateway_transaction(
+    item: BankSettlementItem,
+    gateway_transactions_by_id: dict[int, GatewayTransaction] | None,
+) -> GatewayTransaction:
+    """Resolve an item's GatewayTransaction from preloaded Tier 2 dict or ORM fallback."""
+    if gateway_transactions_by_id is None:
+        return item.gateway_transaction
+    resolved = gateway_transactions_by_id.get(item.gateway_transaction_id)
+    if resolved is None:
+        raise ReconciliationError(
+            f"Missing preloaded GatewayTransaction #{item.gateway_transaction_id} "
+            f"for settlement item #{item.id} (settlement #{item.settlement_id})."
+        )
+    return resolved
+
+
 def evaluate_stage2(
     gw_txn: GatewayTransaction | None,
     items: list[BankSettlementItem],
     *,
     has_eligible_bank_batches: bool,
     has_partial_bank_import: bool,
+    settlements_by_id: dict[int, BankSettlement] | None = None,
 ) -> tuple[str, Decimal | None, str | None, Decimal | None, list[str], bool]:
     """
     Evaluate Stage 2 (GatewayTransaction vs aggregated eligible BankSettlementItems).
@@ -173,7 +206,9 @@ def evaluate_stage2(
                 )
             return Status.MISSING_FROM_SETTLEMENT, None, None, None, reasons, warning
 
-        item_currencies = sorted({item.settlement.currency for item in items})
+        item_currencies = sorted(
+            {_resolve_item_settlement(item, settlements_by_id).currency for item in items}
+        )
         if len(item_currencies) > 1:
             return (
                 Status.SETTLEMENT_CURRENCY_MISMATCH,
@@ -229,7 +264,9 @@ def evaluate_stage2(
         return Status.NOT_CHECKED, None, None, None, [], False
 
     reasons = [NON_SUCCESS_SETTLEMENT_REASON]
-    item_currencies = sorted({item.settlement.currency for item in items})
+    item_currencies = sorted(
+        {_resolve_item_settlement(item, settlements_by_id).currency for item in items}
+    )
     if len(item_currencies) > 1:
         reasons.append(
             "Unexpected settlement items span mixed currencies "
@@ -300,6 +337,7 @@ def build_order_transaction_result(
     has_partial_bank_import: bool,
     has_partial_business_import: bool = False,
     has_partial_gateway_import: bool = False,
+    settlements_by_id: dict[int, BankSettlement] | None = None,
 ) -> ReconciliationResult:
     """Build one unsaved `ORDER_TRANSACTION` ReconciliationResult for a distinct order_id."""
     payment_status, stage1_diff, stage1_reasons = evaluate_stage1(
@@ -320,6 +358,7 @@ def build_order_transaction_result(
         items,
         has_eligible_bank_batches=has_eligible_bank_batches,
         has_partial_bank_import=has_partial_bank_import,
+        settlements_by_id=settlements_by_id,
     )
     amount_difference, comparison_stage = resolve_primary_amount_difference(
         payment_match_status=payment_status,
@@ -364,6 +403,8 @@ def build_settlement_gross_result(
     settlement: BankSettlement,
     items: list[BankSettlementItem],
     partial_bank_batch_ids: frozenset[int],
+    settlements_by_id: dict[int, BankSettlement] | None = None,
+    gateway_transactions_by_id: dict[int, GatewayTransaction] | None = None,
 ) -> ReconciliationResult:
     """
     Build one unsaved `SETTLEMENT_GROSS` ReconciliationResult per eligible BankSettlement.
@@ -372,15 +413,17 @@ def build_settlement_gross_result(
     currency so cross-currency items (e.g. a USD gateway transaction settled under an
     INR BankSettlement) are never summed across currencies.
     """
-    mismatched_currency_items: list[BankSettlementItem] = []
+    mismatched_currency_items: list[tuple[BankSettlementItem, GatewayTransaction]] = []
     for item in items:
-        if item.settlement_id != settlement.id or item.settlement.currency != settlement.currency:
+        item_settlement = _resolve_item_settlement(item, settlements_by_id)
+        if item.settlement_id != settlement.id or item_settlement.currency != settlement.currency:
             raise ReconciliationError(
                 f"Inconsistent settlement item #{item.id} for settlement '{settlement.settlement_reference}' "
                 f"(expected settlement #{settlement.id} in '{settlement.currency}')."
             )
-        if item.gateway_transaction.currency != settlement.currency:
-            mismatched_currency_items.append(item)
+        item_gw = _resolve_item_gateway_transaction(item, gateway_transactions_by_id)
+        if item_gw.currency != settlement.currency:
+            mismatched_currency_items.append((item, item_gw))
 
     reasons: list[str] = []
     has_partial_warning = False
@@ -393,8 +436,8 @@ def build_settlement_gross_result(
         diff = None
         comparison_stage = None
         conflict_details = ", ".join(
-            f"{item.gateway_transaction.gateway_transaction_id} ({item.gateway_transaction.currency})"
-            for item in mismatched_currency_items
+            f"{item_gw.gateway_transaction_id} ({item_gw.currency})"
+            for _, item_gw in mismatched_currency_items
         )
         reasons.append(
             f"Settlement '{settlement.settlement_reference}' ({settlement.currency}) contains "
