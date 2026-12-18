@@ -111,6 +111,7 @@ frontend/
     │   └── AuthContext.jsx
     ├── pages/
     │   ├── DashboardPage.jsx
+    │   ├── ForgotPasswordPage.jsx
     │   ├── LoginPage.jsx
     │   └── NotFoundPage.jsx
     └── styles/
