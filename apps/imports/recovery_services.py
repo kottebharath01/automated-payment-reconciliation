@@ -10,7 +10,9 @@ from psycopg import errors as psycopg_errors
 from rest_framework import status
 from rest_framework.exceptions import APIException, NotFound, ValidationError
 
-from apps.imports.models import ImportBatch
+from apps.imports.cleanup_services import is_db_backend_active
+from apps.imports.error_classification import MAX_FAILURE_REASON_LENGTH, is_lock_not_available_error
+from apps.imports.models import ImportBatch, ImportJob, ImportStagedFile
 from apps.imports.services import fail_import_batch
 from apps.payments.models import (
     BankSettlement,
@@ -49,10 +51,9 @@ def _is_lock_not_available(exc: OperationalError) -> bool:
     if cause is None:
         return False
     sqlstate = getattr(cause, "sqlstate", None)
-    return (
-        isinstance(cause, psycopg_errors.LockNotAvailable)
-        and sqlstate == "55P03"
-    )
+    if isinstance(cause, psycopg_errors.LockNotAvailable) and sqlstate == "55P03":
+        return True
+    return is_lock_not_available_error(exc)
 
 
 def recover_stale_processing_batch(
@@ -62,11 +63,12 @@ def recover_stale_processing_batch(
     reason: str | None = None,
 ) -> ImportBatch:
     """
-    Safely transition a stale PROCESSING ImportBatch to FAILED under a FOR UPDATE lock.
+    Safely transition a stale PROCESSING (or stale QUEUED async) ImportBatch to FAILED.
 
-    Uses a bounded PostgreSQL transaction-local lock_timeout so an active import holding
-    the row lock triggers SQLSTATE 55P03 -> HTTP 409 rather than hanging or aborting a live
-    import, and verifies zero linked transaction/settlement records exist before failing.
+    Follows canonical lock ordering when an ImportJob exists (ImportJob NOWAIT ->
+    ImportBatch NOWAIT -> ImportStagedFile NOWAIT), refuses recovery while an active
+    worker lease holds the job, fences any stale worker by clearing execution_token,
+    and verifies zero linked financial records exist before failing.
     """
     extract_valid_actor_pk(acting_admin, message=IsAdminRole.message)
     cleaned_reason = (reason or "").strip() or (
@@ -93,16 +95,28 @@ def recover_stale_processing_batch(
                 lock=True,
             )
 
-            batch = (
-                ImportBatch.objects.select_for_update()
-                .filter(pk=batch_id)
+            # Canonical lock ordering: lock ImportJob first when present before ImportBatch NOWAIT.
+            job = (
+                ImportJob.objects.select_for_update(of=("self",), nowait=True)
+                .filter(import_batch_id=batch_id)
                 .first()
             )
+            batch_qs = (
+                ImportBatch.objects.select_for_update(nowait=True)
+                if job is not None
+                else ImportBatch.objects.select_for_update()
+            )
+            batch = batch_qs.filter(pk=batch_id).first()
             if batch is None:
                 raise NotFound(f"ImportBatch #{batch_id} does not exist.")
 
-            # Re-check current status after acquiring the lock
-            if batch.import_status != ImportBatch.ImportStatus.PROCESSING:
+            now = timezone.now()
+            allowed_statuses = (
+                (ImportBatch.ImportStatus.PROCESSING, ImportBatch.ImportStatus.QUEUED)
+                if job is not None
+                else (ImportBatch.ImportStatus.PROCESSING,)
+            )
+            if batch.import_status not in allowed_statuses:
                 raise ImportBatchRecoveryConflictError(
                     detail=(
                         f"ImportBatch #{batch.id} has status '{batch.import_status}' "
@@ -110,9 +124,24 @@ def recover_stale_processing_batch(
                     )
                 )
 
+            if job is not None and job.status == ImportJob.JobStatus.PROCESSING:
+                if job.lease_expires_at is not None and job.lease_expires_at > now:
+                    pid_active = is_db_backend_active(
+                        connection,
+                        job.worker_db_pid,
+                        job.worker_db_session_start,
+                    )
+                    raise ImportBatchRecoveryConflictError(
+                        detail=(
+                            f"ImportBatch #{batch.id} has an active worker lease until "
+                            f"{job.lease_expires_at.isoformat()} (pid_active={pid_active}) "
+                            "and cannot be marked FAILED."
+                        )
+                    )
+
             # Secondary safeguard: enforce minimum batch age
             min_age = timedelta(minutes=stale_minutes)
-            if timezone.now() - batch.uploaded_at < min_age:
+            if now - batch.uploaded_at < min_age:
                 raise ValidationError(
                     {
                         "detail": (
@@ -137,13 +166,58 @@ def recover_stale_processing_batch(
                     )
                 )
 
+            full_reason = f"{cleaned_reason} (recovered by admin '{validated_admin.username}')"
+            bounded_reason = (
+                full_reason
+                if len(full_reason) <= MAX_FAILURE_REASON_LENGTH
+                else f"{full_reason[: MAX_FAILURE_REASON_LENGTH - 3]}..."
+            )
+            batch.failure_reason = bounded_reason
+            batch.save(update_fields=["failure_reason"])
+
             recovered = fail_import_batch(
                 batch=batch,
-                reason=f"{cleaned_reason} (recovered by admin '{validated_admin.username}')",
+                reason=full_reason,
                 user=validated_admin,
                 total_records=0,
                 failed_records=0,
             )
+
+            if job is not None:
+                job.status = ImportJob.JobStatus.FAILED
+                job.current_phase = ImportJob.Phase.FAILED
+                job.completed_at = now
+                job.execution_token = None
+                job.worker_id = ""
+                job.worker_db_pid = None
+                job.worker_db_session_start = None
+                job.heartbeat_at = None
+                job.lease_expires_at = None
+                job.last_error_code = "ADMIN_MARKED_FAILED"
+                job.failure_reason = bounded_reason
+                job.save(
+                    update_fields=[
+                        "status",
+                        "current_phase",
+                        "completed_at",
+                        "execution_token",
+                        "worker_id",
+                        "worker_db_pid",
+                        "worker_db_session_start",
+                        "heartbeat_at",
+                        "lease_expires_at",
+                        "last_error_code",
+                        "failure_reason",
+                        "updated_at",
+                    ]
+                )
+                staged = (
+                    ImportStagedFile.objects.select_for_update(nowait=True)
+                    .filter(import_batch_id=batch.id)
+                    .first()
+                )
+                if staged is not None:
+                    staged.delete()
     except OperationalError as exc:
         if _is_lock_not_available(exc):
             logger.warning(
@@ -160,7 +234,7 @@ def recover_stale_processing_batch(
         raise
 
     logger.info(
-        "Admin '%s' recovered stale PROCESSING batch id=%s as FAILED.",
+        "Admin '%s' recovered stale batch id=%s as FAILED.",
         validated_admin.username,
         recovered.id,
     )

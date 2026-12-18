@@ -193,6 +193,8 @@ class EndToEndWorkflowIntegrationTests(APITransactionTestCase):
         file_name: str,
         expected_status: int | None = status.HTTP_201_CREATED,
     ):
+        from apps.imports.worker_services import drain_queued_import_jobs
+
         uploaded = SimpleUploadedFile(
             file_name,
             csv_text.encode("utf-8"),
@@ -203,9 +205,24 @@ class EndToEndWorkflowIntegrationTests(APITransactionTestCase):
             data={"file": uploaded},
             format="multipart",
         )
-        if expected_status is not None:
+        if expected_status is not None and expected_status != status.HTTP_201_CREATED:
             self.assertEqual(resp.status_code, expected_status, resp.data)
-        return resp
+            return resp
+
+        if expected_status == status.HTTP_201_CREATED:
+            self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, resp.data)
+
+        if resp.status_code != status.HTTP_202_ACCEPTED:
+            return resp
+
+        drain_queued_import_jobs(worker_id="integration-test-worker")
+        poll_resp = client.get(resp.data["status_url"])
+        self.assertEqual(poll_resp.status_code, status.HTTP_200_OK, poll_resp.data)
+        hydrated = dict(poll_resp.data)
+        hydrated["transactions_created"] = hydrated.get("successful_records", 0)
+        hydrated["errors"] = hydrated.get("error_summary", [])
+        poll_resp.data = hydrated
+        return poll_resp
 
     def _upload_business_csv(
         self,
@@ -748,13 +765,22 @@ class EndToEndWorkflowIntegrationTests(APITransactionTestCase):
             expected_status=status.HTTP_409_CONFLICT,
         )
 
-        # Invalid bank CSV -> 400 FAILED batch
+        # Invalid structural headers rejected synchronously with 400 before staging
         self._upload_bank_csv(
             finance_client,
             csv_text="settlement_reference,currency\nSTL-BAD,INR\n",
             file_name="invalid_headers.csv",
             expected_status=status.HTTP_400_BAD_REQUEST,
         )
+
+        # Bank CSV with all invalid rows -> accepted async (202), marked FAILED by worker
+        all_bad_resp = self._upload_bank_csv(
+            finance_client,
+            csv_text=f"{BANK_CSV_HEADER}\nSTL-BAD,2026-11-28,INR,100.00,0.00,0.00,0.00,100.00,GW-NOPE,100.00\n",
+            file_name="all_invalid_rows.csv",
+            expected_status=status.HTTP_201_CREATED,
+        )
+        self.assertEqual(all_bad_resp.data["import_status"], ImportBatch.ImportStatus.FAILED)
 
         # Partial bank CSV (1 valid row + 1 invalid unknown gateway row) -> 201 COMPLETED & eligible
         partial_csv = "\n".join(
@@ -873,17 +899,17 @@ class EndToEndWorkflowIntegrationTests(APITransactionTestCase):
             ]
         )
         with patch.object(
-            BankSettlementItem,
-            "save",
+            BankSettlementItem.objects,
+            "bulk_create",
             side_effect=DatabaseError("simulated settlement item crash"),
         ):
-            with self.assertRaisesMessage(DatabaseError, "simulated settlement item crash"):
-                self._upload_bank_csv(
-                    finance_client,
-                    csv_text=csv_2,
-                    file_name="stl_fr_2.csv",
-                    expected_status=None,
-                )
+            crash_resp = self._upload_bank_csv(
+                finance_client,
+                csv_text=csv_2,
+                file_name="stl_fr_2.csv",
+                expected_status=None,
+            )
+            self.assertEqual(crash_resp.data["import_status"], ImportBatch.ImportStatus.FAILED)
 
         self.assertFalse(BankSettlement.objects.filter(settlement_reference="STL-FR-2").exists())
         failed_batch = ImportBatch.objects.get(file_name="stl_fr_2.csv")

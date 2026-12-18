@@ -283,7 +283,9 @@ def build_batch_result_summary(batch: ImportBatch) -> dict:
     """Build a structured result summary including reconciliation eligibility."""
     eligible = batch.is_eligible_for_reconciliation
     warning = None
-    if batch.import_status == ImportBatch.ImportStatus.PROCESSING:
+    if batch.import_status == ImportBatch.ImportStatus.QUEUED:
+        message = "Batch is queued for asynchronous processing and is not eligible for reconciliation."
+    elif batch.import_status == ImportBatch.ImportStatus.PROCESSING:
         message = "Batch is still processing and is not eligible for reconciliation."
     elif batch.import_status == ImportBatch.ImportStatus.FAILED:
         message = "Batch failed file-level validation or processing and is not eligible for reconciliation."
@@ -305,7 +307,10 @@ def build_batch_result_summary(batch: ImportBatch) -> dict:
         "total_records": batch.total_records,
         "successful_records": batch.successful_records,
         "failed_records": batch.failed_records,
+        "settlements_created": batch.settlements_created,
         "is_eligible_for_reconciliation": eligible,
         "warning": warning,
         "message": message,
+        "failure_reason": batch.failure_reason,
+        "errors": list(batch.error_summary or []),
     }

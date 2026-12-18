@@ -193,6 +193,42 @@ def validate_payment_transaction_fields(
     }
 
 
+def build_payment_created_audit_entry(
+    *,
+    txn,
+    txn_id_field: str,
+    created_action: str,
+    entity_type: str,
+    entity_label: str,
+    user,
+    cleaned_fields: dict[str, Any],
+    import_batch: ImportBatch | None = None,
+) -> dict[str, Any]:
+    """Build the standardized AuditLog payload for a newly created payment transaction."""
+    cleaned_txn_id = cleaned_fields[txn_id_field]
+    cleaned_order_id = cleaned_fields["order_id"]
+    cleaned_currency = cleaned_fields["currency"]
+    cleaned_status = cleaned_fields["payment_status"]
+    return {
+        "user": user,
+        "action": created_action,
+        "entity_type": entity_type,
+        "entity_id": txn.id,
+        "description": (
+            f"Created {entity_label} #{txn.id} ({txn_id_field}='{cleaned_txn_id}', "
+            f"order_id='{cleaned_order_id}', {cleaned_currency} {txn.amount:.2f})."
+        ),
+        "metadata": {
+            txn_id_field: cleaned_txn_id,
+            "order_id": cleaned_order_id,
+            "amount": f"{txn.amount:.2f}",
+            "currency": cleaned_currency,
+            "payment_status": cleaned_status,
+            "import_batch_id": import_batch.id if import_batch else None,
+        },
+    }
+
+
 def persist_payment_transaction_record(
     *,
     model_class: type[BusinessTransaction] | type[GatewayTransaction],
@@ -206,11 +242,6 @@ def persist_payment_transaction_record(
     allow_processing_batch: bool = False,
 ):
     """Validate model invariants, save a transaction record, and write its AuditLog atomically."""
-    cleaned_txn_id = cleaned_fields[txn_id_field]
-    cleaned_order_id = cleaned_fields["order_id"]
-    cleaned_currency = cleaned_fields["currency"]
-    cleaned_status = cleaned_fields["payment_status"]
-
     txn = model_class(
         **cleaned_fields,
         import_batch=import_batch,
@@ -229,22 +260,16 @@ def persist_payment_transaction_record(
     txn.save()
 
     record_audit_log(
-        user=user,
-        action=created_action,
-        entity_type=entity_type,
-        entity_id=txn.id,
-        description=(
-            f"Created {entity_label} #{txn.id} ({txn_id_field}='{cleaned_txn_id}', "
-            f"order_id='{cleaned_order_id}', {cleaned_currency} {txn.amount:.2f})."
-        ),
-        metadata={
-            txn_id_field: cleaned_txn_id,
-            "order_id": cleaned_order_id,
-            "amount": f"{txn.amount:.2f}",
-            "currency": cleaned_currency,
-            "payment_status": cleaned_status,
-            "import_batch_id": import_batch.id if import_batch else None,
-        },
+        **build_payment_created_audit_entry(
+            txn=txn,
+            txn_id_field=txn_id_field,
+            created_action=created_action,
+            entity_type=entity_type,
+            entity_label=entity_label,
+            user=user,
+            cleaned_fields=cleaned_fields,
+            import_batch=import_batch,
+        )
     )
     return txn
 

@@ -302,6 +302,57 @@ MAX_JSON_BODY_SIZE_BYTES = 1 * 1024 * 1024  # 1 MB
 MAX_CSV_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_IMPORT_ERROR_DETAILS = 20
 
+# Asynchronous CSV import queue & worker configuration (PERF-05B)
+IMPORT_GLOBAL_ACTIVE_LIMIT = _get_int_env("IMPORT_GLOBAL_ACTIVE_LIMIT", default=25, min_value=1)
+IMPORT_USER_ACTIVE_LIMIT = _get_int_env("IMPORT_USER_ACTIVE_LIMIT", default=5, min_value=1)
+IMPORT_MAX_STAGED_STORAGE_BYTES = _get_int_env(
+    "IMPORT_MAX_STAGED_STORAGE_BYTES",
+    default=250 * 1024 * 1024,  # 250 MiB
+    min_value=1024,
+)
+IMPORT_JOB_MAX_ATTEMPTS = _get_int_env("IMPORT_JOB_MAX_ATTEMPTS", default=3, min_value=1)
+IMPORT_JOB_LEASE_SECONDS = _get_int_env("IMPORT_JOB_LEASE_SECONDS", default=90, min_value=10)
+IMPORT_JOB_HEARTBEAT_INTERVAL_SECONDS = _get_int_env(
+    "IMPORT_JOB_HEARTBEAT_INTERVAL_SECONDS",
+    default=15,
+    min_value=1,
+)
+IMPORT_PRIMARY_KEEPALIVE_INTERVAL_SECONDS = _get_int_env(
+    "IMPORT_PRIMARY_KEEPALIVE_INTERVAL_SECONDS",
+    default=30,
+    min_value=1,
+)
+IMPORT_STATEMENT_TIMEOUT_MS = _get_int_env(
+    "IMPORT_STATEMENT_TIMEOUT_MS",
+    default=60000,
+    min_value=0,
+)
+IMPORT_RETRY_BASE_DELAY_SECONDS = _get_int_env(
+    "IMPORT_RETRY_BASE_DELAY_SECONDS",
+    default=5,
+    min_value=1,
+)
+IMPORT_RETRY_MAX_DELAY_SECONDS = _get_int_env(
+    "IMPORT_RETRY_MAX_DELAY_SECONDS",
+    default=300,
+    min_value=1,
+)
+IMPORT_RETRY_DEFER_SECONDS = _get_int_env(
+    "IMPORT_RETRY_DEFER_SECONDS",
+    default=5,
+    min_value=1,
+)
+IMPORT_STAGED_FILE_RETENTION_HOURS = _get_int_env(
+    "IMPORT_STAGED_FILE_RETENTION_HOURS",
+    default=24,
+    min_value=1,
+)
+IMPORT_QUEUE_ADMISSION_RETRY_AFTER_SECONDS = _get_int_env(
+    "IMPORT_QUEUE_ADMISSION_RETRY_AFTER_SECONDS",
+    default=30,
+    min_value=1,
+)
+
 # Security defaults & HTTPS/HSTS hardening
 SECURE_SSL_REDIRECT = False
 SECURE_REDIRECT_EXEMPT = []

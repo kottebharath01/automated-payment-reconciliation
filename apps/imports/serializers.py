@@ -2,7 +2,7 @@
 
 from rest_framework import serializers
 
-from apps.imports.models import ImportBatch
+from apps.imports.models import ImportBatch, ImportJob
 
 
 class UploaderSummarySerializer(serializers.Serializer):
@@ -37,6 +37,13 @@ class ImportBatchSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class RowImportErrorSerializer(serializers.Serializer):
+    """Read-only row-level validation error reported in bank settlement upload responses."""
+
+    row = serializers.IntegerField(read_only=True)
+    error = serializers.CharField(read_only=True)
+
+
 class ImportBatchResultSummarySerializer(serializers.Serializer):
     """Read-only serializer for import batch summary and eligibility status."""
 
@@ -47,16 +54,89 @@ class ImportBatchResultSummarySerializer(serializers.Serializer):
     total_records = serializers.IntegerField(read_only=True)
     successful_records = serializers.IntegerField(read_only=True)
     failed_records = serializers.IntegerField(read_only=True)
+    settlements_created = serializers.IntegerField(read_only=True)
     is_eligible_for_reconciliation = serializers.BooleanField(read_only=True)
     warning = serializers.CharField(allow_null=True, read_only=True)
     message = serializers.CharField(read_only=True)
+    failure_reason = serializers.CharField(read_only=True)
+    errors = RowImportErrorSerializer(many=True, read_only=True)
 
 
-class RowImportErrorSerializer(serializers.Serializer):
-    """Read-only row-level validation error reported in bank settlement upload responses."""
+class AsyncImportAcceptedSerializer(serializers.Serializer):
+    """Read-only response serializer returned on HTTP 202 Accepted CSV submission."""
 
-    row = serializers.IntegerField(read_only=True)
-    error = serializers.CharField(read_only=True)
+    batch_id = serializers.IntegerField(read_only=True)
+    job_id = serializers.IntegerField(read_only=True)
+    source_type = serializers.CharField(read_only=True)
+    file_name = serializers.CharField(read_only=True)
+    import_status = serializers.CharField(read_only=True)
+    job_status = serializers.CharField(read_only=True)
+    current_phase = serializers.CharField(read_only=True)
+    status_url = serializers.CharField(read_only=True)
+    batch_status_url = serializers.CharField(read_only=True)
+    message = serializers.CharField(read_only=True)
+
+
+class ImportJobStatusSerializer(serializers.ModelSerializer):
+    """
+    Read-only serializer for per-user asynchronous ImportJob status, progress, and bounded failures.
+
+    Intentionally excludes execution_token, staged BYTEA bytes, internal worker PIDs,
+    and raw exception tracebacks.
+    """
+
+    job_id = serializers.IntegerField(source="id", read_only=True)
+    batch_id = serializers.IntegerField(source="import_batch_id", read_only=True)
+    source_type = serializers.CharField(source="import_batch.source_type", read_only=True)
+    file_name = serializers.CharField(source="import_batch.file_name", read_only=True)
+    import_status = serializers.CharField(source="import_batch.import_status", read_only=True)
+    job_status = serializers.CharField(source="status", read_only=True)
+    total_records = serializers.IntegerField(source="import_batch.total_records", read_only=True)
+    successful_records = serializers.IntegerField(source="import_batch.successful_records", read_only=True)
+    failed_records = serializers.IntegerField(source="import_batch.failed_records", read_only=True)
+    settlements_created = serializers.IntegerField(source="import_batch.settlements_created", read_only=True)
+    is_eligible_for_reconciliation = serializers.BooleanField(
+        source="import_batch.is_eligible_for_reconciliation",
+        read_only=True,
+    )
+    error_summary = RowImportErrorSerializer(
+        source="import_batch.error_summary",
+        many=True,
+        read_only=True,
+    )
+
+    class Meta:
+        model = ImportJob
+        fields = [
+            "job_id",
+            "batch_id",
+            "source_type",
+            "file_name",
+            "import_status",
+            "job_status",
+            "current_phase",
+            "attempt_count",
+            "retry_count",
+            "max_attempts",
+            "processed_records",
+            "bytes_processed",
+            "total_records",
+            "successful_records",
+            "failed_records",
+            "settlements_created",
+            "is_eligible_for_reconciliation",
+            "failure_reason",
+            "last_error_code",
+            "error_summary",
+            "available_at",
+            "heartbeat_at",
+            "lease_expires_at",
+            "started_at",
+            "completed_at",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
 
 
 class BankSettlementUploadResultSerializer(ImportBatchResultSummarySerializer):

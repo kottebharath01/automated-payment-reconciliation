@@ -10,6 +10,9 @@ from apps.imports.views import (
     ImportBatchListView,
     ImportBatchMarkFailedView,
     ImportBatchResultsView,
+    ImportBatchStatusView,
+    ImportJobDetailView,
+    ImportJobListView,
 )
 
 urlpatterns = [
@@ -21,10 +24,17 @@ urlpatterns = [
         name="import-batch-results",
     ),
     path(
+        "batches/<int:pk>/status/",
+        ImportBatchStatusView.as_view(),
+        name="import-batch-status",
+    ),
+    path(
         "batches/<int:pk>/mark-failed/",
         ImportBatchMarkFailedView.as_view(),
         name="import-batch-mark-failed",
     ),
+    path("jobs/", ImportJobListView.as_view(), name="import-job-list"),
+    path("jobs/<int:pk>/", ImportJobDetailView.as_view(), name="import-job-detail"),
     path(
         "bank-settlements/",
         BankSettlementUploadView.as_view(),

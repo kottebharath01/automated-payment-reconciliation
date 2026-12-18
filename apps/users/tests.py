@@ -15,7 +15,7 @@ from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import AnonymousUser, Group, Permission
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import IntegrityError, connections, transaction
+from django.db import IntegrityError, OperationalError, connection, connections, transaction
 from django.test import (
     LiveServerTestCase,
     RequestFactory,
@@ -23,6 +23,7 @@ from django.test import (
     TransactionTestCase,
     override_settings,
 )
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone as dj_timezone
 from rest_framework import status
@@ -37,7 +38,11 @@ from rest_framework.throttling import SimpleRateThrottle
 
 from apps.payments.parsers import BoundedJSONParser
 from apps.users.admin import AuditLogAdmin, CustomUserAdmin
-from apps.users.audit_services import record_audit_log
+from apps.users.audit_services import (
+    DEFAULT_AUDIT_LOG_BULK_SIZE,
+    record_audit_log,
+    record_audit_logs_bulk,
+)
 from apps.users.models import AuditLog, User
 from apps.users.permissions import (
     IsAdminOrFinanceRole,
@@ -2765,3 +2770,304 @@ class SharedActorValidationHelperTests(TestCase):
         for_update_queries = [q["sql"] for q in captured if "FOR UPDATE" in q["sql"]]
         self.assertEqual(len(for_update_queries), 1)
         self.assertIn('ORDER BY "users"."id" ASC FOR UPDATE', for_update_queries[0])
+
+
+class AuditLogBulkServiceTests(TestCase):
+    """Verify PERF-03 record_audit_logs_bulk parity, sanitization, validation, and rollback."""
+
+    def setUp(self) -> None:
+        self.finance = User.objects.create_user(
+            username="audit_bulk_fin",
+            email="audit_bulk_fin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.admin = User.objects.create_superuser(
+            username="audit_bulk_admin",
+            email="audit_bulk_admin@example.com",
+            password="StrongPassword#2026",
+        )
+
+    def test_record_audit_logs_bulk_inserts_multiple_records_with_generated_ids(self) -> None:
+        """Basic bulk insertion persists multiple rows in one INSERT and populates DB IDs."""
+        entries = (
+            entry
+            for entry in [
+                {
+                    "user": self.finance,
+                    "action": "BUSINESS_TRANSACTION_CREATED",
+                    "entity_type": "BUSINESS_TRANSACTION",
+                    "entity_id": 101,
+                    "description": "Created txn 101.",
+                    "metadata": {"order_id": "ORD-101", "amount": "10.00"},
+                },
+                {
+                    "user": self.admin,
+                    "action": "GATEWAY_TRANSACTION_CREATED",
+                    "entity_type": "GATEWAY_TRANSACTION",
+                    "entity_id": "202",
+                    "description": "Created txn 202.",
+                    "metadata": {"order_id": "ORD-202", "amount": "20.00"},
+                },
+                {
+                    "user": None,
+                    "action": "SYSTEM_NOTE",
+                    "entity_type": "IMPORT_BATCH",
+                },
+            ]
+        )
+
+        with self.assertNumQueries(1):
+            created = record_audit_logs_bulk(entries)
+
+        self.assertEqual(len(created), 3)
+        self.assertEqual(DEFAULT_AUDIT_LOG_BULK_SIZE, 1000)
+        for obj in created:
+            self.assertIsNotNone(obj.id)
+            self.assertIsNotNone(obj.created_at)
+
+        db_rows = list(AuditLog.objects.filter(id__in=[c.id for c in created]).order_by("id"))
+        self.assertEqual(len(db_rows), 3)
+        self.assertEqual(db_rows[0].user_id, self.finance.id)
+        self.assertEqual(db_rows[0].entity_id, "101")
+        self.assertEqual(db_rows[1].user_id, self.admin.id)
+        self.assertEqual(db_rows[1].metadata, {"order_id": "ORD-202", "amount": "20.00"})
+        self.assertIsNone(db_rows[2].user_id)
+        self.assertEqual(db_rows[2].entity_id, "")
+        self.assertEqual(db_rows[2].description, "")
+        self.assertEqual(db_rows[2].metadata, {})
+
+    def test_record_audit_logs_bulk_matches_single_record_field_and_redaction_parity(self) -> None:
+        """Bulk helper matches record_audit_log() across field normalization and nested redaction."""
+        payloads = [
+            {
+                "user": self.finance,
+                "action": "SENSITIVE_PARITY_1",
+                "entity_type": "USER",
+                "entity_id": 55,
+                "description": "Nested secret check.",
+                "metadata": {
+                    "password": "secret-password",
+                    "new_password": "new-secret",
+                    "token": "tok-123",
+                    "API_KEY": "key-abc",
+                    "nested": {
+                        "secret_key": "sk-xyz",
+                        "safe": "visible",
+                        "items": [{"Authorization": "Bearer secret", "keep": 1}],
+                    },
+                },
+            },
+            {
+                "user": None,
+                "action": "SENSITIVE_PARITY_2",
+                "entity_type": "IMPORT_BATCH",
+                "entity_id": None,
+                "description": "",
+                "metadata": None,
+            },
+        ]
+
+        single_logs = [record_audit_log(**payload) for payload in payloads]
+        bulk_logs = record_audit_logs_bulk(payloads)
+
+        self.assertEqual(len(bulk_logs), len(single_logs))
+        for single, bulk in zip(single_logs, bulk_logs):
+            single.refresh_from_db()
+            bulk.refresh_from_db()
+            self.assertEqual(bulk.user_id, single.user_id)
+            self.assertEqual(bulk.action, single.action)
+            self.assertEqual(bulk.entity_type, single.entity_type)
+            self.assertEqual(bulk.entity_id, single.entity_id)
+            self.assertEqual(bulk.description, single.description)
+            self.assertEqual(bulk.metadata, single.metadata)
+
+        self.assertEqual(bulk_logs[0].metadata["password"], "[REDACTED]")
+        self.assertEqual(bulk_logs[0].metadata["new_password"], "[REDACTED]")
+        self.assertEqual(bulk_logs[0].metadata["token"], "[REDACTED]")
+        self.assertEqual(bulk_logs[0].metadata["API_KEY"], "[REDACTED]")
+        self.assertEqual(bulk_logs[0].metadata["nested"]["secret_key"], "[REDACTED]")
+        self.assertEqual(bulk_logs[0].metadata["nested"]["safe"], "visible")
+        self.assertEqual(
+            bulk_logs[0].metadata["nested"]["items"][0],
+            {"Authorization": "[REDACTED]", "keep": 1},
+        )
+        self.assertEqual(bulk_logs[1].entity_id, "")
+        self.assertEqual(bulk_logs[1].metadata, {})
+
+    def test_record_audit_logs_bulk_empty_input_performs_zero_queries(self) -> None:
+        """Empty iterables return [] cleanly without executing SQL INSERTs."""
+        for empty_entries in ([], (), (item for item in ())):
+            with self.assertNumQueries(0):
+                result = record_audit_logs_bulk(empty_entries)
+            self.assertEqual(result, [])
+        self.assertEqual(AuditLog.objects.count(), 0)
+
+    def test_record_audit_logs_bulk_respects_valid_and_rejects_invalid_batch_sizes(self) -> None:
+        """Valid batch_size chunks INSERTs cleanly; invalid batch_size raises ValueError with 0 queries."""
+        entries = [
+            {
+                "user": self.finance,
+                "action": "CHUNK_CHECK",
+                "entity_type": "BUSINESS_TRANSACTION",
+                "entity_id": str(idx),
+                "description": f"Row {idx}",
+            }
+            for idx in range(5)
+        ]
+
+        with self.assertNumQueries(3):
+            created = record_audit_logs_bulk(entries, batch_size=2)
+        self.assertEqual(len(created), 5)
+        self.assertEqual(AuditLog.objects.filter(action="CHUNK_CHECK").count(), 5)
+
+        for invalid_size in (0, -1, -100, True, False, None, "2", 2.5):
+            with self.subTest(batch_size=invalid_size):
+                with self.assertNumQueries(0):
+                    with self.assertRaises(ValueError):
+                        record_audit_logs_bulk([], batch_size=invalid_size)
+                with self.assertNumQueries(0):
+                    with self.assertRaises(ValueError):
+                        record_audit_logs_bulk(entries[:1], batch_size=invalid_size)
+
+    def test_record_audit_logs_bulk_rejects_invalid_entries_without_partial_writes(self) -> None:
+        """Malformed, incomplete, or unexpected-field entries fail fast before any SQL insert."""
+        unsaved_user = User(username="unsaved", email="unsaved@example.com")
+        valid_entry = {
+            "user": self.finance,
+            "action": "VALID_FIRST",
+            "entity_type": "USER",
+            "entity_id": "1",
+        }
+        invalid_entries = [
+            "not-a-mapping",
+            {},
+            {"user": self.finance, "action": "ONLY_ACTION"},
+            {"user": self.finance, "action": "A", "entity_type": "USER", "extra": "bad"},
+            {"user": unsaved_user, "action": "A", "entity_type": "USER"},
+            {"user": self.finance, "action": "   ", "entity_type": "USER"},
+            {"user": self.finance, "action": "A" * 101, "entity_type": "USER"},
+            {"user": self.finance, "action": "A", "entity_type": "E" * 51},
+            {"user": self.finance, "action": "A", "entity_type": "USER", "entity_id": True},
+            {"user": self.finance, "action": "A", "entity_type": "USER", "entity_id": "X" * 65},
+            {"user": self.finance, "action": "A", "entity_type": "USER", "description": None},
+            {"user": self.finance, "action": "A", "entity_type": "USER", "metadata": ["not", "dict"]},
+        ]
+
+        for bad_entry in invalid_entries:
+            with self.subTest(bad_entry=bad_entry):
+                with self.assertNumQueries(0):
+                    with self.assertRaises(ValueError):
+                        record_audit_logs_bulk([valid_entry, bad_entry])
+
+        for bad_container in (None, "str", b"bytes", valid_entry):
+            with self.subTest(bad_container=type(bad_container).__name__):
+                with self.assertNumQueries(0):
+                    with self.assertRaises(ValueError):
+                        record_audit_logs_bulk(bad_container)  # type: ignore[arg-type]
+
+        self.assertEqual(AuditLog.objects.count(), 0)
+
+    def test_record_audit_logs_bulk_handles_non_string_keys_and_unsaved_users_with_pk(self) -> None:
+        """Mixed/non-string keys and unsaved Users (with or without PK) raise ValueError safely."""
+        unsaved_no_pk = User(username="unsaved_no_pk", email="unsaved_no_pk@example.com")
+        unsaved_with_pk = User(
+            id=999999,
+            username="unsaved_with_pk",
+            email="unsaved_with_pk@example.com",
+        )
+
+        invalid_key_and_user_entries = [
+            {1: "bad"},
+            {(1, 2): "bad", 99: "other"},
+            {
+                1: "mixed",
+                "extra": "unexpected",
+                "user": self.finance,
+                "action": "A",
+                "entity_type": "USER",
+            },
+            {
+                "user": unsaved_no_pk,
+                "action": "A",
+                "entity_type": "USER",
+            },
+            {
+                "user": unsaved_with_pk,
+                "action": "A",
+                "entity_type": "USER",
+            },
+            {
+                "user": AnonymousUser(),
+                "action": "A",
+                "entity_type": "USER",
+            },
+            {
+                "user": "not-a-user",
+                "action": "A",
+                "entity_type": "USER",
+            },
+        ]
+
+        for bad_entry in invalid_key_and_user_entries:
+            with self.subTest(bad_entry=bad_entry):
+                with self.assertNumQueries(0):
+                    with self.assertRaises(ValueError):
+                        record_audit_logs_bulk([bad_entry])
+
+        self.assertEqual(AuditLog.objects.count(), 0)
+
+        # Confirm genuinely persisted User and user=None still succeed.
+        persisted = User.objects.get(pk=self.finance.pk)
+        created = record_audit_logs_bulk(
+            [
+                {"user": persisted, "action": "PERSISTED_USER_OK", "entity_type": "USER"},
+                {"user": None, "action": "NONE_USER_OK", "entity_type": "USER"},
+            ]
+        )
+        self.assertEqual(len(created), 2)
+        self.assertEqual(created[0].user_id, persisted.id)
+        self.assertIsNone(created[1].user_id)
+
+    def test_record_audit_logs_bulk_propagates_db_failures_and_preserves_caller_transaction(self) -> None:
+        """DB failures propagate unchanged and caller atomic blocks roll back cleanly."""
+        entries = [
+            {
+                "user": self.finance,
+                "action": "ATOMIC_BULK_1",
+                "entity_type": "BUSINESS_TRANSACTION",
+                "entity_id": "1",
+                "description": "Entry 1",
+            },
+            {
+                "user": self.finance,
+                "action": "ATOMIC_BULK_2",
+                "entity_type": "BUSINESS_TRANSACTION",
+                "entity_id": "2",
+                "description": "Entry 2",
+            },
+        ]
+
+        with patch(
+            "apps.users.audit_services.AuditLog.objects.bulk_create",
+            side_effect=OperationalError("simulated bulk audit DB failure"),
+        ):
+            with self.assertRaises(OperationalError):
+                with transaction.atomic():
+                    record_audit_log(
+                        user=self.finance,
+                        action="PRIOR_IN_TX",
+                        entity_type="USER",
+                        entity_id=self.finance.id,
+                    )
+                    record_audit_logs_bulk(entries)
+
+        self.assertEqual(AuditLog.objects.count(), 0)
+
+        # Also prove record_audit_logs_bulk does not commit independently when a caller fails afterward.
+        with self.assertRaises(RuntimeError):
+            with transaction.atomic():
+                record_audit_logs_bulk(entries)
+                raise RuntimeError("caller failed after bulk audit")
+
+        self.assertEqual(AuditLog.objects.count(), 0)

@@ -33,7 +33,7 @@ def _fetch_existing_field_values(
     )
 
 
-def import_business_transactions_csv(*, user, uploaded_file) -> dict[str, Any]:
+def import_business_transactions_csv(*, user, uploaded_file, **worker_kwargs) -> dict[str, Any]:
     """Validate and ingest a Business Transactions CSV file."""
     return import_payment_transactions_csv(
         user=user,
@@ -49,4 +49,5 @@ def import_business_transactions_csv(*, user, uploaded_file) -> dict[str, Any]:
         entity_label="BusinessTransaction",
         resource_label="business transaction",
         fetch_existing_fn=_fetch_existing_field_values,
+        **worker_kwargs,
     )
