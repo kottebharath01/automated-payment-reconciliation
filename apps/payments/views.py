@@ -9,7 +9,6 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.payments.models import (
-    BankSettlement,
     BankSettlementItem,
     BusinessTransaction,
     GatewayTransaction,

@@ -8279,3 +8279,211 @@ class Perf05BPhase2ConnectionAndAmbiguousCommitTests(TransactionTestCase):
         self.assertEqual(dec_inc.outcome, "FAILED")
         self.assertEqual(dec_inc.error_code, "INCONSISTENT_COMMIT_STATE")
         self.assertFalse(ImportStagedFile.objects.filter(import_batch_id=enq_inc["import_batch"].pk).exists())
+
+
+class WorkerHealthAndObservabilityTests(APITransactionTestCase):
+    """Phase 9 F-01 verification for authenticated worker-health telemetry and worker logging."""
+
+    def setUp(self) -> None:
+        self.admin = User.objects.create_user(
+            username="wh_admin",
+            email="wh_admin@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.ADMIN,
+        )
+        self.finance = User.objects.create_user(
+            username="wh_finance",
+            email="wh_finance@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+        )
+        self.inactive_user = User.objects.create_user(
+            username="wh_inactive",
+            email="wh_inactive@example.com",
+            password="StrongPassword#2026",
+            role=User.Role.FINANCE,
+            is_active=False,
+        )
+        self.admin_token = Token.objects.create(user=self.admin)
+        self.finance_token = Token.objects.create(user=self.finance)
+
+        self.admin_client = APIClient()
+        self.admin_client.credentials(HTTP_AUTHORIZATION=f"Token {self.admin_token.key}")
+        self.finance_client = APIClient()
+        self.finance_client.credentials(HTTP_AUTHORIZATION=f"Token {self.finance_token.key}")
+        self.worker_health_url = reverse("import-worker-health")
+
+    def _csv_file(self, name: str, order_id: str) -> SimpleUploadedFile:
+        now_iso = dj_timezone.now().isoformat()
+        payload = (
+            "business_transaction_id,order_id,amount,currency,payment_status,transaction_date\n"
+            f"BUS-{order_id},{order_id},125.00,INR,SUCCESS,{now_iso}\n"
+        ).encode("utf-8")
+        return SimpleUploadedFile(name, payload, content_type="text/csv")
+
+    def test_worker_health_permissions_methods_and_query_allowlist(self) -> None:
+        """Verify 401/403/405/400/200 enforcement on GET /api/imports/worker-health/."""
+        anon = APIClient()
+        self.assertEqual(anon.get(self.worker_health_url).status_code, status.HTTP_401_UNAUTHORIZED)
+
+        inactive_client = APIClient()
+        inactive_client.force_authenticate(user=self.inactive_user)
+        self.assertEqual(
+            inactive_client.get(self.worker_health_url).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        viewer = SimpleNamespace(
+            id=999888,
+            username="wh_viewer",
+            is_authenticated=True,
+            is_active=True,
+            role="VIEWER",
+        )
+        viewer_client = APIClient()
+        viewer_client.force_authenticate(user=viewer)
+        self.assertEqual(
+            viewer_client.get(self.worker_health_url).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        self.assertEqual(
+            self.admin_client.post(self.worker_health_url, {}).status_code,
+            status.HTTP_405_METHOD_NOT_ALLOWED,
+        )
+        self.assertEqual(
+            self.finance_client.get(self.worker_health_url, {"unexpected": "1"}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        for client in (self.admin_client, self.finance_client):
+            res = client.get(self.worker_health_url)
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            self.assertEqual(res.data["status"], "ok")
+            self.assertEqual(res.data["worker_liveness"], "idle")
+            self.assertEqual(res.data["queued_jobs"], 0)
+            self.assertEqual(res.data["processing_jobs"], 0)
+            self.assertEqual(res.data["failed_jobs"], 0)
+            self.assertEqual(res.data["expired_leases"], 0)
+            self.assertIsNone(res.data["oldest_queued_job_age_seconds"])
+            self.assertIsNone(res.data["oldest_claimable_job_age_seconds"])
+
+    def test_worker_health_reports_queue_active_stalled_states_without_leaking_secrets(self) -> None:
+        """Verify active, stalled (expired lease / stale queue), and non-sensitive schema."""
+        from apps.imports.enqueue_services import enqueue_csv_import
+        from apps.imports.worker_services import claim_next_import_job
+
+        secret_token_text = str(uuid.uuid4())
+        enq_q = enqueue_csv_import(
+            user=self.finance,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            uploaded_file=self._csv_file("sensitive_queued_name.csv", "ORD-WH-Q"),
+        )
+        enq_p = enqueue_csv_import(
+            user=self.finance,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            uploaded_file=self._csv_file("sensitive_proc_name.csv", "ORD-WH-P"),
+        )
+        enq_f = enqueue_csv_import(
+            user=self.finance,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            uploaded_file=self._csv_file("sensitive_fail_name.csv", "ORD-WH-F"),
+        )
+        ImportJob.objects.filter(pk=enq_f["import_job"].pk).update(
+            status=ImportJob.JobStatus.FAILED,
+            current_phase=ImportJob.Phase.FAILED,
+            attempt_count=1,
+            retry_count=0,
+            failure_reason="Sensitive internal traceback token=" + secret_token_text,
+            last_error_code="UNEXPECTED_IMPORT_ERROR",
+        )
+        ImportBatch.objects.filter(pk=enq_f["import_batch"].pk).update(
+            import_status=ImportBatch.ImportStatus.FAILED,
+        )
+
+        # Claim enq_q? Notice FIFO claims enq_q first, leaving enq_p queued!
+        claimed = claim_next_import_job(worker_id="internal-secret-host:99999:t1", lease_seconds=90)
+        self.assertIsNotNone(claimed)
+
+        active_res = self.admin_client.get(self.worker_health_url)
+        self.assertEqual(active_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(active_res.data["status"], "ok")
+        self.assertEqual(active_res.data["worker_liveness"], "active")
+        self.assertEqual(active_res.data["queued_jobs"], 1)
+        self.assertEqual(active_res.data["claimable_queued_jobs"], 1)
+        self.assertEqual(active_res.data["processing_jobs"], 1)
+        self.assertEqual(active_res.data["active_leased_jobs"], 1)
+        self.assertEqual(active_res.data["recent_heartbeat_jobs"], 1)
+        self.assertEqual(active_res.data["failed_jobs"], 1)
+        self.assertEqual(active_res.data["expired_leases"], 0)
+        self.assertGreaterEqual(active_res.data["oldest_queued_job_age_seconds"], 0.0)
+        self.assertGreaterEqual(active_res.data["oldest_claimable_job_age_seconds"], 0.0)
+        self.assertEqual(active_res.data["staged_files_count"], 3)
+        self.assertGreater(active_res.data["staged_storage_bytes"], 0)
+
+        serialized = active_res.content.decode("utf-8")
+        for forbidden in (
+            str(claimed.execution_token),
+            "internal-secret-host",
+            "sensitive_queued_name.csv",
+            "sensitive_proc_name.csv",
+            secret_token_text,
+            "worker_db_pid",
+            "execution_token",
+            "worker_id",
+        ):
+            self.assertNotIn(forbidden, serialized)
+
+        # Simulate expired lease -> degraded / stalled
+        now = dj_timezone.now()
+        ImportJob.objects.filter(pk=claimed.job_id).update(
+            lease_expires_at=now - timedelta(seconds=5),
+        )
+        expired_res = self.finance_client.get(self.worker_health_url)
+        self.assertEqual(expired_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(expired_res.data["status"], "degraded")
+        self.assertEqual(expired_res.data["worker_liveness"], "stalled")
+        self.assertEqual(expired_res.data["expired_leases"], 1)
+
+        # Clear expired job to COMPLETED, make remaining queued job older than lease_seconds -> stalled
+        ImportJob.objects.filter(pk=claimed.job_id).update(
+            status=ImportJob.JobStatus.COMPLETED,
+            current_phase=ImportJob.Phase.COMPLETED,
+            lease_expires_at=None,
+            execution_token=None,
+        )
+        ImportJob.objects.filter(pk=enq_p["import_job"].pk).update(
+            available_at=now - timedelta(seconds=120),
+            created_at=now - timedelta(seconds=120),
+        )
+        stale_q_res = self.admin_client.get(self.worker_health_url)
+        self.assertEqual(stale_q_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(stale_q_res.data["status"], "degraded")
+        self.assertEqual(stale_q_res.data["worker_liveness"], "stalled")
+        self.assertGreater(stale_q_res.data["oldest_claimable_job_age_seconds"], 90.0)
+
+    def test_worker_loop_emits_operational_logs_without_sensitive_tokens(self) -> None:
+        """Verify worker loop emits startup, claim/completion, and exit logs safely."""
+        from apps.imports.enqueue_services import enqueue_csv_import
+        from apps.imports.worker_services import run_import_worker_loop
+
+        enq = enqueue_csv_import(
+            user=self.finance,
+            source_type=ImportBatch.SourceType.BUSINESS,
+            uploaded_file=self._csv_file("op_log_bus.csv", "ORD-LOG-1"),
+        )
+        with self.assertLogs("apps.imports.worker_services", level="INFO") as captured:
+            summary = run_import_worker_loop(
+                concurrency=1,
+                poll_interval_seconds=0.05,
+                once=True,
+                close_worker_connections_on_exit=False,
+            )
+        self.assertEqual(summary["completed"], 1, msg=f"summary={summary}, logs={captured.output}")
+        joined = "\n".join(captured.output)
+        self.assertIn("Import worker loop started", joined)
+        self.assertIn(f"Worker claimed job_id={enq['import_job'].id}", joined)
+        self.assertIn(f"Worker completed job_id={enq['import_job'].id}", joined)
+        self.assertIn("Import worker loop exited cleanly", joined)
+        self.assertNotIn("execution_token", joined)
+        self.assertNotIn("BUS-ORD-LOG-1", joined)

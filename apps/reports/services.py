@@ -52,6 +52,8 @@ ZERO_AMOUNT = Decimal("0.00")
 PERCENT_HUNDRED = Decimal("100")
 TWO_DECIMAL_QUANTIZER = Decimal("0.01")
 AGGREGATE_DECIMAL_FIELD = DecimalField(max_digits=18, decimal_places=2)
+REPORT_ID_CHUNK_SIZE = 5000
+REPORT_EXCEPTION_ITERATOR_CHUNK_SIZE = 2000
 
 DUPLICATE_IMPORT_FILTER_NOTE = (
     "Duplicate rejection audit events are not linked to individual import_batch IDs "
@@ -209,6 +211,61 @@ def _zero_currency_differences_block() -> dict[str, dict[str, Any]]:
         "stage2_order_settlement": _zero_stage_diff_block(),
         "stage2_settlement_gross": _zero_stage_diff_block(),
     }
+
+
+def _aggregate_by_currency_chunked(
+    queryset,
+    *,
+    scope_ids: list[int] | None,
+    currency_field: str,
+    annotations: dict[str, Any],
+    int_fields: tuple[str, ...],
+    decimal_fields: tuple[str, ...],
+    chunk_size: int = REPORT_ID_CHUNK_SIZE,
+) -> dict[str, dict[str, Any]]:
+    """
+    Aggregate grouped per-currency metrics without exceeding PostgreSQL's bind-parameter limit.
+
+    When `scope_ids` is None (unscoped mode), runs a single grouped SQL query. When
+    `scope_ids` is provided (explicit run snapshot), returns immediately for empty scopes
+    or accumulates exact grouped totals across chunks of at most `chunk_size` primary keys.
+    """
+    if scope_ids is None:
+        return {
+            row[currency_field]: row
+            for row in queryset.values(currency_field).annotate(**annotations)
+        }
+
+    if not scope_ids:
+        return {}
+
+    if len(scope_ids) <= chunk_size:
+        id_chunks = [scope_ids]
+    else:
+        deduped_ids = list(dict.fromkeys(scope_ids))
+        id_chunks = [
+            deduped_ids[start : start + chunk_size]
+            for start in range(0, len(deduped_ids), chunk_size)
+        ]
+
+    merged: dict[str, dict[str, Any]] = {}
+    for id_chunk in id_chunks:
+        chunk_rows = queryset.filter(id__in=id_chunk).values(currency_field).annotate(**annotations)
+        for row in chunk_rows:
+            curr = row[currency_field]
+            bucket = merged.get(curr)
+            if bucket is None:
+                bucket = {currency_field: curr}
+                for key in int_fields:
+                    bucket[key] = 0
+                for key in decimal_fields:
+                    bucket[key] = ZERO_AMOUNT
+                merged[curr] = bucket
+            for key in int_fields:
+                bucket[key] += int(row[key] or 0)
+            for key in decimal_fields:
+                bucket[key] += row[key] if row[key] is not None else ZERO_AMOUNT
+    return merged
 
 
 def get_reconciliation_summary_report(
@@ -466,13 +523,17 @@ def get_financial_summary_report(
 
     if explicit_run is not None:
         scope = explicit_run.snapshot_scope
-        bus_qs = bus_qs.filter(id__in=scope.get("business_transaction_ids") or [])
-        gw_qs = gw_qs.filter(id__in=scope.get("gateway_transaction_ids") or [])
-        stl_qs = stl_qs.filter(id__in=scope.get("bank_settlement_ids") or [])
-        item_qs = item_qs.filter(id__in=scope.get("bank_settlement_item_ids") or [])
+        bus_scope_ids: list[int] | None = list(scope.get("business_transaction_ids") or [])
+        gw_scope_ids: list[int] | None = list(scope.get("gateway_transaction_ids") or [])
+        stl_scope_ids: list[int] | None = list(scope.get("bank_settlement_ids") or [])
+        item_scope_ids: list[int] | None = list(scope.get("bank_settlement_item_ids") or [])
         source_scope_mode = "explicit_run_snapshot"
         source_scope_run_id: int | None = explicit_run.id
     else:
+        bus_scope_ids = None
+        gw_scope_ids = None
+        stl_scope_ids = None
+        item_scope_ids = None
         source_scope_mode = "all_source_records"
         source_scope_run_id = None
 
@@ -507,70 +568,86 @@ def get_financial_summary_report(
         stl_qs = stl_qs.filter(settlement_date__lte=parsed_to)
         item_qs = item_qs.filter(settlement__settlement_date__lte=parsed_to)
 
-    bus_by_curr = {
-        row["currency"]: row
-        for row in bus_qs.values("currency").annotate(
-            count=Count("id"),
-            total_amount=Coalesce(
-                Sum("amount"),
-                Value(ZERO_AMOUNT),
-                output_field=AGGREGATE_DECIMAL_FIELD,
-            ),
-        )
+    txn_annotations = {
+        "count": Count("id"),
+        "total_amount": Coalesce(
+            Sum("amount"),
+            Value(ZERO_AMOUNT),
+            output_field=AGGREGATE_DECIMAL_FIELD,
+        ),
     }
-    gw_by_curr = {
-        row["currency"]: row
-        for row in gw_qs.values("currency").annotate(
-            count=Count("id"),
-            total_amount=Coalesce(
-                Sum("amount"),
-                Value(ZERO_AMOUNT),
-                output_field=AGGREGATE_DECIMAL_FIELD,
-            ),
-        )
-    }
-    stl_by_curr = {
-        row["currency"]: row
-        for row in stl_qs.values("currency").annotate(
-            count=Count("id"),
-            gross_amount=Coalesce(
+    bus_by_curr = _aggregate_by_currency_chunked(
+        bus_qs,
+        scope_ids=bus_scope_ids,
+        currency_field="currency",
+        annotations=txn_annotations,
+        int_fields=("count",),
+        decimal_fields=("total_amount",),
+    )
+    gw_by_curr = _aggregate_by_currency_chunked(
+        gw_qs,
+        scope_ids=gw_scope_ids,
+        currency_field="currency",
+        annotations=txn_annotations,
+        int_fields=("count",),
+        decimal_fields=("total_amount",),
+    )
+    stl_by_curr = _aggregate_by_currency_chunked(
+        stl_qs,
+        scope_ids=stl_scope_ids,
+        currency_field="currency",
+        annotations={
+            "count": Count("id"),
+            "gross_amount": Coalesce(
                 Sum("gross_amount"),
                 Value(ZERO_AMOUNT),
                 output_field=AGGREGATE_DECIMAL_FIELD,
             ),
-            fee_amount=Coalesce(
+            "fee_amount": Coalesce(
                 Sum("fee_amount"),
                 Value(ZERO_AMOUNT),
                 output_field=AGGREGATE_DECIMAL_FIELD,
             ),
-            refund_amount=Coalesce(
+            "refund_amount": Coalesce(
                 Sum("refund_amount"),
                 Value(ZERO_AMOUNT),
                 output_field=AGGREGATE_DECIMAL_FIELD,
             ),
-            adjustment_amount=Coalesce(
+            "adjustment_amount": Coalesce(
                 Sum("adjustment_amount"),
                 Value(ZERO_AMOUNT),
                 output_field=AGGREGATE_DECIMAL_FIELD,
             ),
-            net_amount=Coalesce(
+            "net_amount": Coalesce(
                 Sum("net_amount"),
                 Value(ZERO_AMOUNT),
                 output_field=AGGREGATE_DECIMAL_FIELD,
             ),
-        )
-    }
-    items_by_curr = {
-        row["settlement__currency"]: row
-        for row in item_qs.values("settlement__currency").annotate(
-            item_count=Count("id"),
-            total_item_amount=Coalesce(
+        },
+        int_fields=("count",),
+        decimal_fields=(
+            "gross_amount",
+            "fee_amount",
+            "refund_amount",
+            "adjustment_amount",
+            "net_amount",
+        ),
+    )
+    items_by_curr = _aggregate_by_currency_chunked(
+        item_qs,
+        scope_ids=item_scope_ids,
+        currency_field="settlement__currency",
+        annotations={
+            "item_count": Count("id"),
+            "total_item_amount": Coalesce(
                 Sum("item_amount"),
                 Value(ZERO_AMOUNT),
                 output_field=AGGREGATE_DECIMAL_FIELD,
             ),
-        )
-    }
+        },
+        int_fields=("item_count",),
+        decimal_fields=("total_item_amount",),
+    )
 
     source_currencies: dict[str, Any] = {}
     for curr in target_currencies:
@@ -931,29 +1008,37 @@ def get_exception_summary_report(
     )
 
     reason_counter: Counter[str] = Counter()
-    matching_ids: list[str] = []
-    if total_exceptions > 0:
-        for row_id, reasons in exc_qs.values_list("id", "mismatch_reasons"):
-            matching_ids.append(str(row_id))
-            if isinstance(reasons, list):
-                for item in reasons:
-                    if isinstance(item, str) and item:
-                        reason_counter[item] += 1
-
     audit_reopen_events_count = 0
-    if matching_ids:
-        reopen_audit_qs = AuditLog.objects.filter(
-            entity_type=EXCEPTION_AUDIT_ENTITY_TYPE,
-            action=AUDIT_ACTION_REOPENED,
-            entity_id__in=matching_ids,
-        )
+    if total_exceptions > 0:
         reopen_audit_qs = _apply_datetime_range(
-            reopen_audit_qs,
+            AuditLog.objects.filter(
+                entity_type=EXCEPTION_AUDIT_ENTITY_TYPE,
+                action=AUDIT_ACTION_REOPENED,
+            ),
             field_name="created_at",
             start_dt=start_dt,
             end_dt_exclusive=end_dt_exclusive,
         )
-        audit_reopen_events_count = reopen_audit_qs.count()
+        chunk_ids: list[str] = []
+        for row_id, reasons in exc_qs.values_list("id", "mismatch_reasons").iterator(
+            chunk_size=REPORT_EXCEPTION_ITERATOR_CHUNK_SIZE
+        ):
+            chunk_ids.append(str(row_id))
+            if isinstance(reasons, list):
+                for item in reasons:
+                    if isinstance(item, str) and item:
+                        reason_counter[item] += 1
+            if len(chunk_ids) >= REPORT_ID_CHUNK_SIZE:
+                audit_reopen_events_count += reopen_audit_qs.filter(
+                    entity_id__in=chunk_ids
+                ).count()
+                chunk_ids.clear()
+
+        if chunk_ids:
+            audit_reopen_events_count += reopen_audit_qs.filter(
+                entity_id__in=chunk_ids
+            ).count()
+            chunk_ids.clear()
 
     by_mismatch_reason = [
         {"reason": reason, "count": count}
@@ -995,6 +1080,7 @@ def _zero_import_group_block() -> dict[str, int]:
     """Return zero-initialized batch and row metrics for one ImportBatch group."""
     return {
         "total_batches": 0,
+        "queued_batches": 0,
         "completed_batches": 0,
         "processing_batches": 0,
         "failed_batches": 0,
@@ -1062,6 +1148,7 @@ def get_import_summary_report(
     Status = ImportBatch.ImportStatus
     grouped_rows = batches_qs.values("source_type").annotate(
         total_batches=Count("id"),
+        queued_batches=Count("id", filter=Q(import_status=Status.QUEUED)),
         completed_batches=Count("id", filter=Q(import_status=Status.COMPLETED)),
         processing_batches=Count("id", filter=Q(import_status=Status.PROCESSING)),
         failed_batches=Count("id", filter=Q(import_status=Status.FAILED)),

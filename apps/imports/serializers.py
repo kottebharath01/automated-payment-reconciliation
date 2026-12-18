@@ -197,3 +197,25 @@ class MarkImportBatchFailedSerializer(serializers.Serializer):
         allow_blank=True,
         default="",
     )
+
+
+class ImportWorkerHealthSerializer(serializers.Serializer):
+    """Read-only serializer for authenticated import queue and worker-liveness metrics."""
+
+    status = serializers.CharField(read_only=True)
+    worker_liveness = serializers.CharField(read_only=True)
+    queued_jobs = serializers.IntegerField(read_only=True)
+    claimable_queued_jobs = serializers.IntegerField(read_only=True)
+    processing_jobs = serializers.IntegerField(read_only=True)
+    active_leased_jobs = serializers.IntegerField(read_only=True)
+    recent_heartbeat_jobs = serializers.IntegerField(read_only=True)
+    active_db_backends = serializers.IntegerField(read_only=True)
+    failed_jobs = serializers.IntegerField(read_only=True)
+    completed_jobs = serializers.IntegerField(read_only=True)
+    expired_leases = serializers.IntegerField(read_only=True)
+    oldest_queued_job_age_seconds = serializers.FloatField(read_only=True, allow_null=True)
+    oldest_claimable_job_age_seconds = serializers.FloatField(read_only=True, allow_null=True)
+    staged_files_count = serializers.IntegerField(read_only=True)
+    staged_storage_bytes = serializers.IntegerField(read_only=True)
+    expired_staged_files = serializers.IntegerField(read_only=True)
+    lease_seconds = serializers.IntegerField(read_only=True)

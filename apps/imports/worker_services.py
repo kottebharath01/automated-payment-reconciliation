@@ -366,6 +366,14 @@ def process_one_import_job(
     )
     if claimed is None:
         return None
+    logger.info(
+        "Worker claimed job_id=%s batch_id=%s source_type=%s attempt=%s/%s.",
+        claimed.job_id,
+        claimed.batch_id,
+        claimed.source_type,
+        claimed.attempt_count,
+        claimed.max_attempts,
+    )
     return execute_claimed_import_job(
         claimed,
         lease_seconds=lease_seconds,
@@ -481,8 +489,19 @@ def run_import_worker_loop(
             return
         last_sweep_mono = now_mono
         try:
-            recover_expired_import_leases(limit=50)
-            cleanup_staged_import_files(limit=100)
+            lease_stats = recover_expired_import_leases(limit=50)
+            cleanup_stats = cleanup_staged_import_files(limit=100)
+            if (
+                lease_stats.get("requeued", 0)
+                or lease_stats.get("failed", 0)
+                or cleanup_stats.get("deleted", 0)
+            ):
+                logger.info(
+                    "Worker maintenance sweep: leases_requeued=%s leases_failed=%s staged_deleted=%s.",
+                    lease_stats.get("requeued", 0),
+                    lease_stats.get("failed", 0),
+                    cleanup_stats.get("deleted", 0),
+                )
         except Exception:
             logger.exception("Error during worker lease-recovery / staged-file cleanup sweep.")
 
@@ -500,6 +519,21 @@ def run_import_worker_loop(
                 summary["failed"] += 1
             elif code == "FENCED":
                 summary["fenced"] += 1
+        if code == "COMPLETED":
+            logger.info(
+                "Worker completed job_id=%s batch_id=%s.",
+                outcome.get("job_id"),
+                outcome.get("batch_id"),
+            )
+        else:
+            logger.warning(
+                "Worker job_id=%s batch_id=%s finished with outcome=%s error_code=%s attempt=%s.",
+                outcome.get("job_id"),
+                outcome.get("batch_id"),
+                code,
+                outcome.get("error_code", ""),
+                outcome.get("attempt_count"),
+            )
 
     def _thread_claim_and_execute(slot: int) -> bool:
         close_old_connections()
@@ -529,6 +563,13 @@ def run_import_worker_loop(
             if close_worker_connections_on_exit:
                 connections.close_all()
 
+    logger.info(
+        "Import worker loop started (concurrency=%s, poll_interval=%.2fs, maintenance_interval=%.1fs, once=%s).",
+        worker_slots,
+        poll_seconds,
+        sweep_seconds,
+        once,
+    )
     try:
         _run_maintenance_sweep(force=True)
 
@@ -622,4 +663,13 @@ def run_import_worker_loop(
     finally:
         _restore_signal_handlers(previous_signals)
 
+    logger.info(
+        "Import worker loop exited cleanly: processed=%s completed=%s retried=%s deferred=%s failed=%s fenced=%s.",
+        summary["processed"],
+        summary["completed"],
+        summary["retried"],
+        summary["deferred"],
+        summary["failed"],
+        summary["fenced"],
+    )
     return summary

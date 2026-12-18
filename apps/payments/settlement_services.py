@@ -4,7 +4,7 @@ import io
 import itertools
 import logging
 from collections.abc import Iterator
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 
 from django.conf import settings

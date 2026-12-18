@@ -13,6 +13,7 @@ from apps.imports.views import (
     ImportBatchStatusView,
     ImportJobDetailView,
     ImportJobListView,
+    ImportWorkerHealthView,
 )
 
 urlpatterns = [
@@ -35,6 +36,11 @@ urlpatterns = [
     ),
     path("jobs/", ImportJobListView.as_view(), name="import-job-list"),
     path("jobs/<int:pk>/", ImportJobDetailView.as_view(), name="import-job-detail"),
+    path(
+        "worker-health/",
+        ImportWorkerHealthView.as_view(),
+        name="import-worker-health",
+    ),
     path(
         "bank-settlements/",
         BankSettlementUploadView.as_view(),

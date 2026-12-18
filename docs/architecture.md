@@ -10,11 +10,14 @@ flowchart TD
     Proxy --> WSGI["Django 5.2 + DRF (config/urls.py)"]
 
     WSGI --> Users["apps/users (Auth, RBAC, Users, AuditLog)"]
-    WSGI --> Imports["apps/imports (ImportBatch, BANK CSV, Stale Recovery)"]
+    WSGI --> Imports["apps/imports (Async Queue, Enqueue, Worker Health)"]
     WSGI --> Payments["apps/payments (Business, Gateway, Bank Settlements)"]
     WSGI --> Recon["apps/reconciliation (Locking, Snapshot, Matching, Results)"]
     WSGI --> Exc["apps/exceptions (Locked Triage Workflow)"]
     WSGI --> Reports["apps/reports (Read-Only Aggregations)"]
+
+    Worker["run_import_worker Daemon (SKIP LOCKED)"] --> Imports
+    Worker --> Payments
 
     Imports --> Payments
     Recon --> Payments
@@ -26,7 +29,7 @@ flowchart TD
     Reports --> Recon
     Reports --> Users
 
-    Users --> PG[("PostgreSQL 18 (9 Domain Tables + Locks)")]
+    Users --> PG[("PostgreSQL 18 (11 Domain Tables + Locks)")]
     Imports --> PG
     Payments --> PG
     Recon --> PG
@@ -38,10 +41,10 @@ flowchart TD
 
 | Module | Primary Responsibility | Migrations | Key Components |
 |---|---|---|---|
-| `config/` | Runtime configuration, root URL routing (`/api/health/` + `/api/<app>/`), WSGI/ASGI entrypoints, security & E2E integration tests | N/A | `settings.py`, `urls.py`, `tests.py`, `test_integration.py` |
-| `apps/users/` | Custom `User` model (`ADMIN` / `FINANCE`), `CustomUserManager`, token & session authentication, role permissions, append-only `AuditLog` writer, user validators | Yes (`0001`) | `models.py`, `services.py`, `audit_services.py`, `permissions.py`, `validators.py` |
-| `apps/imports/` | `ImportBatch` lifecycle (`PROCESSING`, `COMPLETED`, `FAILED`), `BANK` settlement CSV upload orchestration, duplicate batch rejection logging, stale `PROCESSING` recovery | Yes (`0001`) | `models.py`, `services.py`, `recovery_services.py`, `validators.py` |
-| `apps/payments/` | JSON Business/Gateway transaction ingestion (`DecimalSafeJSONParser`), bank settlement CSV parsing/persistence, immutable source models, custom `MonetaryDecimalField` | Yes (`0001`–`0002`) | `models.py`, `fields.py`, `parsers.py`, `services.py`, `settlement_services.py`, `validators.py` |
+| `config/` | Runtime configuration, root URL routing (`/api/health/`, `/api/health/ready/` + `/api/<app>/`), WSGI/ASGI entrypoints, security & E2E integration tests | N/A | `settings.py`, `database.py`, `urls.py`, `tests.py`, `test_integration.py` |
+| `apps/users/` | Custom `User` model (`ADMIN` / `FINANCE`), `CustomUserManager`, token & session authentication, role permissions, append-only `AuditLog` writer & bulk audit writer, user validators | Yes (`0001`) | `models.py`, `services.py`, `audit_services.py`, `permissions.py`, `validators.py` |
+| `apps/imports/` | `ImportBatch`, `ImportJob`, `ImportStagedFile` tracking (`QUEUED`, `PROCESSING`, `COMPLETED`, `FAILED`), async CSV enqueue quotas, PostgreSQL `SKIP LOCKED` worker (`run_import_worker`), heartbeat/lease fencing, retry & recovery, queue health monitoring | Yes (`0001`–`0002`) | `models.py`, `services.py`, `enqueue_services.py`, `worker_services.py`, `lease_services.py`, `retry_services.py`, `cleanup_services.py`, `recovery_services.py`, `error_classification.py`, `validators.py` |
+| `apps/payments/` | JSON & streaming CSV Business/Gateway/Bank settlement ingestion (`DecimalSafeJSONParser`, chunked bulk inserts/audits), immutable source models, custom `MonetaryDecimalField` | Yes (`0001`–`0002`) | `models.py`, `fields.py`, `parsers.py`, `services.py`, `transaction_import_services.py`, `business_import_services.py`, `gateway_import_services.py`, `settlement_services.py`, `validators.py` |
 | `apps/reconciliation/` | Two-stage reconciliation engine, PostgreSQL advisory locking, frozen 7-list `snapshot_scope`, deterministic `scope_hash` computation, stale `RUNNING` recovery | Yes (`0001`–`0003`) | `models.py`, `locking.py`, `snapshot.py`, `matching.py`, `services.py`, `recovery_services.py` |
 | `apps/exceptions/` | Exception review queue filtering (`review_status != NOT_REQUIRED`), locked workflow state transitions, and per-exception audit history inspection | None | `services.py`, `serializers.py`, `views.py`, `exceptions.py` |
 | `apps/reports/` | Currency-isolated operational and financial summaries across runs, imports, differences, exceptions, and duplicate rejection audit logs | None | `services.py`, `serializers.py`, `views.py` |
@@ -52,13 +55,15 @@ Related docs: [README](../README.md) | [API Documentation](api_documentation.md)
 
 ## 3. Domain Database Schema (PostgreSQL 18)
 
-The domain layer persists to **9 custom tables** alongside Django's built-in auth/content-type/session/authtoken infrastructure (`rest_framework.authtoken`):
+The domain layer persists to **11 custom tables** alongside Django's built-in auth/content-type/session/authtoken infrastructure (`rest_framework.authtoken`):
 
 | Domain Table (`db_table`) | App | Role in System |
 |---|---|---|
 | `users` | `users` | `User` accounts (`username`, `email`, `role` in `ADMIN`/`FINANCE`, `is_active`, password hash) |
 | `audit_logs` | `users` | Append-only operational and compliance audit trail (`user`, `action`, `entity_type`, `entity_id`, `description`, `metadata`, `created_at`) |
-| `import_batches` | `imports` | Ingestion job tracking (`source_type` in `BUSINESS`/`GATEWAY`/`BANK`, `import_status`, `file_name`, `file_checksum`, counters, `error_summary`) |
+| `import_batches` | `imports` | Ingestion batch tracking (`source_type` in `BUSINESS`/`GATEWAY`/`BANK`, `import_status` in `QUEUED`/`PROCESSING`/`COMPLETED`/`FAILED`, `file_name`, `file_hash`, counters, `error_summary`) |
+| `import_jobs` | `imports` | Asynchronous job queue, `attempt_count`/`retry_count`/`max_attempts` retry state, `execution_token` fencing, heartbeat/lease timestamps, and progress metrics (`OneToOneField` to `import_batches`) |
+| `import_staged_files` | `imports` | Validated UTF-8 CSV `BYTEA` payload (`1` B to `10 MB`) with SHA-256 hex digest, `octet_length` integrity constraint, and expiration timestamp (`OneToOneField` to `import_batches`) |
 | `business_transactions` | `payments` | Merchant order payment records (`business_transaction_id` unique, `order_id` unique, `amount`, `currency`, `payment_status`, `transaction_date`, `import_batch`) |
 | `gateway_transactions` | `payments` | Payment gateway transaction records (`gateway_transaction_id` unique, `order_id` unique, `amount`, `currency`, `payment_status`, `transaction_date`, `import_batch`) |
 | `bank_settlements` | `payments` | Bank payout batch headers (`settlement_reference` unique, `settlement_date`, `currency`, `gross_amount`, `fee_amount`, `refund_amount`, `adjustment_amount`, `net_amount`, `import_batch`) |
@@ -93,13 +98,15 @@ The domain layer persists to **9 custom tables** alongside Django's built-in aut
   - Strict field validation for identifiers, positive monetary `Decimal(max_digits=12, decimal_places=2)`, case-sensitive currency (`INR` or `USD`), `payment_status` (`SUCCESS`, `FAILED`, `PENDING`), and timezone-aware `transaction_date`.
   - Duplicate `order_id` or `business_transaction_id` / `gateway_transaction_id` returns HTTP `409 Conflict` and records duplicate rejection audit logs (`BUSINESS_TRANSACTION_DUPLICATE_REJECTED` / `GATEWAY_TRANSACTION_DUPLICATE_REJECTED`) tracked by import summary reporting.
 
-### 4.2 Bank Settlement Ingestion (CSV Upload)
+### 4.2 Asynchronous CSV Ingestion (`BUSINESS`, `GATEWAY`, `BANK`)
 
-- **Transport & Validation:** `POST /api/imports/bank-settlements/` accepts multipart file upload (`MultiPartParser`, `FormParser`) capped at `MAX_CSV_UPLOAD_SIZE_BYTES` (`10 * 1024 * 1024` bytes = 10 MB), decoded as UTF-8 / UTF-8-BOM, validated against required `BANK_CSV_HEADERS`.
-- **Execution & Partial Import Tracking:**
-  - Tracks file checksum/metadata in an `ImportBatch` (`source_type='BANK'`). Duplicate active or completed imports return `409 Conflict` and log `IMPORT_DUPLICATE_REJECTED`.
-  - Valid settlement rows create `BankSettlement` and `BankSettlementItem` records atomically per valid settlement group; invalid rows increment `failed_records` and populate bounded `error_summary` (up to `MAX_IMPORT_ERROR_DETAILS=20` entries).
-  - If at least 1 settlement item succeeds (`successful_records >= 1`), the batch finishes `COMPLETED` (with `failed_records > 0` denoting a partial import that triggers warnings during reconciliation) and returns `201 Created`; if 0 records succeed, the batch fails (`FAILED`) and returns `400 Bad Request`.
+- **Enqueue Endpoints (`202 Accepted`):** `POST /api/imports/business-transactions/`, `POST /api/imports/gateway-transactions/`, and `POST /api/imports/bank-settlements/` accept multipart CSV uploads (`max 10 MB`), validate file metadata, UTF-8/BOM encoding incrementally (`64 KB` chunks), required CSV headers, and at least one data row via `validate_csv_upload_stream()` and `iter_csv_structure()`.
+- **Admission Control & Staging:** Under a PostgreSQL transaction advisory lock (`pg_advisory_xact_lock`), `enqueue_csv_import()` enforces per-user (`IMPORT_USER_ACTIVE_LIMIT=5` -> `429`), global active (`IMPORT_GLOBAL_ACTIVE_LIMIT=25` -> `503`), and total staged `BYTEA` caps (`IMPORT_MAX_STAGED_STORAGE_BYTES=250 MiB` -> `503`), rejects active/completed duplicates (`409 Conflict`), and atomically stages `ImportBatch(QUEUED)`, `ImportStagedFile`, and `ImportJob(QUEUED)`.
+- **Background Worker Execution (`python manage.py run_import_worker`):**
+  - Requires English PostgreSQL `lc_messages` (`C`/`POSIX`/`en_*`/`English*`) at startup for fail-closed `SQLSTATE 57014` timeout classification.
+  - Claims eligible jobs via `SELECT ... FOR UPDATE SKIP LOCKED` (`ImportJob -> ImportBatch(NOWAIT)`), verifies staged payload SHA-256 & byte length, maintains a secondary autocommit heartbeat/lease-renewal & fencing thread (`JobExecutionLeaseGuard`) plus primary keepalive pings, and executes streaming bounded parse chunks (`5,000` rows) and bulk DB/audit inserts (`1,000` rows) inside atomic transaction C.
+  - Transient connection (`08*`/`57P01-03`), `statement_timeout` (`57014`), deadlock (`40P01`), and `55P03` errors are inspected conservatively—including checking ambiguous commits prior to retry scheduling—while expired leases and terminal staged payloads are swept periodically by `recover_expired_import_leases()` and `cleanup_staged_import_files()`.
+  - Operational visibility is exposed read-only via `GET /api/imports/worker-health/` (`IsAdminOrFinanceRole`) and uploader-scoped `GET /api/imports/jobs/` and `GET /api/imports/batches/<id>/status/`.
 
 ---
 

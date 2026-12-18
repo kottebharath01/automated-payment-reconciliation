@@ -1,6 +1,6 @@
 """Comprehensive PostgreSQL integration, accuracy, timezone, RBAC, and query tests for reports."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 import hashlib
 from types import SimpleNamespace
@@ -1119,6 +1119,7 @@ class ReportsAPITests(APITransactionTestCase):
             res.data["batches"],
             {
                 "total_batches": 4,
+                "queued_batches": 0,
                 "completed_batches": 2,
                 "processing_batches": 1,
                 "failed_batches": 1,
@@ -2075,3 +2076,250 @@ class ReportsAPITests(APITransactionTestCase):
         # Stage 2 gross: +15 - 25 = -10.00 net, 40.00 abs
         self.assertEqual(all_inr_diff["stage2_settlement_gross"]["net_signed_difference"], "-10.00")
         self.assertEqual(all_inr_diff["stage2_settlement_gross"]["sum_absolute_differences"], "40.00")
+
+    def test_f05_import_summary_queued_batches_empty_queued_only_and_mixed(self) -> None:
+        """Verify queued_batches counts accurately across empty, queued-only, and mixed datasets."""
+        # 1. Empty dataset
+        empty_res = self.admin_client.get(self.import_url)
+        self.assertEqual(empty_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(empty_res.data["batches"]["total_batches"], 0)
+        self.assertEqual(empty_res.data["batches"]["queued_batches"], 0)
+        for src in ("BUSINESS", "GATEWAY", "BANK"):
+            self.assertEqual(empty_res.data["by_source_type"][src]["queued_batches"], 0)
+
+        # 2. Queued-only dataset across sources
+        q_bus = self._create_batch(
+            source_type=ImportBatch.SourceType.BUSINESS,
+            import_status=ImportBatch.ImportStatus.QUEUED,
+            total_records=15,
+            successful_records=0,
+            failed_records=0,
+            suffix="q-only-1",
+        )
+        self._create_batch(
+            source_type=ImportBatch.SourceType.BANK,
+            import_status=ImportBatch.ImportStatus.QUEUED,
+            total_records=25,
+            successful_records=0,
+            failed_records=0,
+            suffix="q-only-2",
+        )
+        q_only_res = self.finance_client.get(self.import_url)
+        self.assertEqual(q_only_res.status_code, status.HTTP_200_OK)
+        q_batches = q_only_res.data["batches"]
+        self.assertEqual(q_batches["total_batches"], 2)
+        self.assertEqual(q_batches["queued_batches"], 2)
+        self.assertEqual(q_batches["completed_batches"], 0)
+        self.assertEqual(q_batches["processing_batches"], 0)
+        self.assertEqual(q_batches["failed_batches"], 0)
+        self.assertEqual(q_batches["total_records"], 40)
+        self.assertEqual(q_only_res.data["by_source_type"]["BUSINESS"]["queued_batches"], 1)
+        self.assertEqual(q_only_res.data["by_source_type"]["GATEWAY"]["queued_batches"], 0)
+        self.assertEqual(q_only_res.data["by_source_type"]["BANK"]["queued_batches"], 1)
+
+        # Filtering by import_status=QUEUED works cleanly
+        q_filter_res = self.admin_client.get(self.import_url, {"import_status": "QUEUED"})
+        self.assertEqual(q_filter_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(q_filter_res.data["batches"]["total_batches"], 2)
+        self.assertEqual(q_filter_res.data["batches"]["queued_batches"], 2)
+
+        # 3. Mixed dataset reconciles sum of all statuses == total_batches
+        self._create_batch(
+            source_type=ImportBatch.SourceType.GATEWAY,
+            import_status=ImportBatch.ImportStatus.PROCESSING,
+            total_records=10,
+            successful_records=0,
+            failed_records=0,
+            suffix="mix-proc",
+        )
+        self._create_batch(
+            source_type=ImportBatch.SourceType.BUSINESS,
+            import_status=ImportBatch.ImportStatus.COMPLETED,
+            total_records=12,
+            successful_records=12,
+            failed_records=0,
+            suffix="mix-comp",
+        )
+        self._create_batch(
+            source_type=ImportBatch.SourceType.BANK,
+            import_status=ImportBatch.ImportStatus.FAILED,
+            total_records=8,
+            successful_records=0,
+            failed_records=8,
+            suffix="mix-fail",
+        )
+        mix_res = self.admin_client.get(self.import_url)
+        self.assertEqual(mix_res.status_code, status.HTTP_200_OK)
+        mix = mix_res.data["batches"]
+        self.assertEqual(mix["total_batches"], 5)
+        self.assertEqual(mix["queued_batches"], 2)
+        self.assertEqual(mix["processing_batches"], 1)
+        self.assertEqual(mix["completed_batches"], 1)
+        self.assertEqual(mix["failed_batches"], 1)
+        self.assertEqual(
+            mix["queued_batches"] + mix["processing_batches"] + mix["completed_batches"] + mix["failed_batches"],
+            mix["total_batches"],
+        )
+        self.assertEqual(
+            self.admin_client.get(self.import_url, {"import_batch": q_bus.id}).data["batches"]["queued_batches"],
+            1,
+        )
+
+    def test_f02_reports_handle_over_65535_ids_without_pg_bind_parameter_overflow(self) -> None:
+        """
+        Regression test for F-02: financial-summary and exception-summary must chunk
+        scopes/IDs exceeding PostgreSQL's 65,535 bind-parameter ceiling at <= 5,000 per query.
+        """
+        txn_dt = datetime(2026, 12, 1, 12, 0, tzinfo=KOLKATA_TZ)
+        stl_dt = date(2026, 12, 1)
+
+        # Create real records spaced across distant IDs (>70,000 range) + empty scope edge test
+        bus_a = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-BIG-1",
+            order_id="ORD-BIG-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=txn_dt,
+            created_by=self.finance,
+        )
+        bus_b = BusinessTransaction.objects.create(
+            business_transaction_id="BUS-BIG-2",
+            order_id="ORD-BIG-2",
+            amount=Decimal("250.50"),
+            currency="USD",
+            payment_status="SUCCESS",
+            transaction_date=txn_dt,
+            created_by=self.finance,
+        )
+        gw_a = GatewayTransaction.objects.create(
+            gateway_transaction_id="GW-BIG-1",
+            order_id="ORD-BIG-1",
+            amount=Decimal("100.00"),
+            currency="INR",
+            payment_status="SUCCESS",
+            transaction_date=txn_dt,
+            created_by=self.finance,
+        )
+        bank_batch = self._create_batch(
+            source_type=ImportBatch.SourceType.BANK,
+            suffix="big",
+        )
+        stl_a = BankSettlement.objects.create(
+            settlement_reference="STL-BIG-1",
+            settlement_date=stl_dt,
+            currency="INR",
+            gross_amount=Decimal("100.00"),
+            fee_amount=Decimal("2.00"),
+            refund_amount=Decimal("0.00"),
+            adjustment_amount=Decimal("0.00"),
+            net_amount=Decimal("98.00"),
+            import_batch=bank_batch,
+            created_by=self.finance,
+        )
+        item_a = BankSettlementItem.objects.create(
+            settlement=stl_a,
+            gateway_transaction=gw_a,
+            item_amount=Decimal("100.00"),
+            row_number=2,
+        )
+
+        # Construct snapshot_scope with > 65,535 distinct integer IDs per entity list
+        filler_ids = list(range(1_000_000, 1_070_000))  # 70,000 distinct IDs
+        big_scope = {
+            "business_transaction_ids": [bus_a.id] + filler_ids + [bus_b.id],
+            "gateway_transaction_ids": [gw_a.id] + filler_ids,
+            "bank_settlement_ids": [stl_a.id] + filler_ids,
+            "bank_settlement_item_ids": [item_a.id] + filler_ids,
+        }
+        big_run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.COMPLETED,
+            scope_hash=hashlib.sha256(b"f02-over-65535-scope").hexdigest(),
+            snapshot_scope=big_scope,
+            triggered_by=self.admin,
+            completed_at=dj_timezone.now(),
+        )
+
+        fin_res = self.admin_client.get(self.financial_url, {"reconciliation_run": big_run.id})
+        self.assertEqual(fin_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            fin_res.data["source_totals"]["currencies"]["INR"]["business_transactions"],
+            {"count": 1, "total_amount": "100.00"},
+        )
+        self.assertEqual(
+            fin_res.data["source_totals"]["currencies"]["USD"]["business_transactions"],
+            {"count": 1, "total_amount": "250.50"},
+        )
+        self.assertEqual(
+            fin_res.data["source_totals"]["currencies"]["INR"]["gateway_transactions"],
+            {"count": 1, "total_amount": "100.00"},
+        )
+        self.assertEqual(
+            fin_res.data["source_totals"]["currencies"]["INR"]["bank_settlements"]["net_amount"],
+            "98.00",
+        )
+        self.assertEqual(
+            fin_res.data["source_totals"]["currencies"]["INR"]["same_currency_settlement_items"],
+            {"item_count": 1, "total_item_amount": "100.00"},
+        )
+
+        # Empty snapshot_scope lists execute cleanly returning zeros without SQL IN () errors
+        empty_scope_run = ReconciliationRun.objects.create(
+            run_status=ReconciliationRun.RunStatus.FAILED,
+            scope_hash=hashlib.sha256(b"f02-empty-scope").hexdigest(),
+            snapshot_scope={
+                "business_transaction_ids": [],
+                "gateway_transaction_ids": [],
+                "bank_settlement_ids": [],
+                "bank_settlement_item_ids": [],
+            },
+            triggered_by=self.admin,
+        )
+        empty_fin = self.admin_client.get(self.financial_url, {"reconciliation_run": empty_scope_run.id})
+        self.assertEqual(empty_fin.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            empty_fin.data["source_totals"]["currencies"]["INR"]["business_transactions"],
+            {"count": 0, "total_amount": "0.00"},
+        )
+
+        # Bulk-insert 70,000 real exception ReconciliationResult rows for exception-summary > 65,535 test
+        total_exc = 70_000
+        exc_objs = [
+            ReconciliationResult(
+                reconciliation_run=big_run,
+                record_type=ReconciliationResult.RecordType.ORDER_TRANSACTION,
+                order_id=f"ORD-EXC-{idx}",
+                payment_match_status=ReconciliationResult.PaymentMatchStatus.MISSING_IN_GATEWAY,
+                settlement_match_status=ReconciliationResult.SettlementMatchStatus.NOT_CHECKED,
+                comparison_stage=ReconciliationResult.ComparisonStage.PAYMENT,
+                business_currency="INR",
+                mismatch_reasons=["MISSING_IN_GATEWAY"],
+                review_status=ReconciliationResult.ReviewStatus.OPEN,
+            )
+            for idx in range(total_exc)
+        ]
+        ReconciliationResult.objects.bulk_create(exc_objs, batch_size=5000)
+
+        sample_ids = list(
+            ReconciliationResult.objects.filter(reconciliation_run=big_run)
+            .order_by("id")
+            .values_list("id", flat=True)
+        )
+        for idx in (0, 35_000, 69_999):
+            record_audit_log(
+                user=self.admin,
+                action=AUDIT_ACTION_REOPENED,
+                entity_type=EXCEPTION_AUDIT_ENTITY_TYPE,
+                entity_id=str(sample_ids[idx]),
+                description=f"Scale reopen {idx}",
+            )
+
+        exc_res = self.admin_client.get(self.exception_url, {"reconciliation_run": big_run.id})
+        self.assertEqual(exc_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(exc_res.data["totals"]["total_exceptions"], total_exc)
+        self.assertEqual(exc_res.data["totals"]["open_count"], total_exc)
+        self.assertEqual(exc_res.data["totals"]["audit_reopen_events_count"], 3)
+        self.assertEqual(
+            exc_res.data["by_mismatch_reason"],
+            [{"reason": "MISSING_IN_GATEWAY", "count": total_exc}],
+        )

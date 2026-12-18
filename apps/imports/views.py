@@ -21,11 +21,13 @@ from apps.imports.serializers import (
     ImportBatchResultSummarySerializer,
     ImportBatchSerializer,
     ImportJobStatusSerializer,
+    ImportWorkerHealthSerializer,
     MarkImportBatchFailedSerializer,
 )
 from apps.imports.services import (
     build_batch_result_summary,
     get_import_batches_queryset,
+    get_import_worker_health,
 )
 from apps.imports.validators import CsvValidationError
 from apps.payments.parsers import BoundedJSONParser
@@ -34,6 +36,7 @@ from apps.users.validators import validate_allowed_query_params
 
 IMPORT_BATCHES_ALLOWED_QUERY_PARAMS = frozenset({"page", "source_type", "import_status"})
 IMPORT_JOBS_ALLOWED_QUERY_PARAMS = frozenset({"page", "status", "source_type"})
+IMPORT_WORKER_HEALTH_ALLOWED_QUERY_PARAMS = frozenset()
 
 
 class ImportBatchListView(APIView):
@@ -248,5 +251,19 @@ class ImportBatchMarkFailedView(APIView):
         )
         return Response(
             ImportBatchSerializer(recovered).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class ImportWorkerHealthView(APIView):
+    """Authenticated operational health & queue telemetry endpoint (ADMIN & FINANCE)."""
+
+    permission_classes = [IsAdminOrFinanceRole]
+
+    def get(self, request: Request) -> Response:
+        validate_allowed_query_params(request, allowed=IMPORT_WORKER_HEALTH_ALLOWED_QUERY_PARAMS)
+        payload = get_import_worker_health(user=request.user)
+        return Response(
+            ImportWorkerHealthSerializer(payload).data,
             status=status.HTTP_200_OK,
         )

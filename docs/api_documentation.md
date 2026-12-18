@@ -1,6 +1,6 @@
 # API Documentation
 
-Complete HTTP API reference for the **Automated Payment Reconciliation System**, covering all **36 URL routes (41 HTTP route/method operations)** across 8 API groups.
+Complete HTTP API reference for the **Automated Payment Reconciliation System**, covering all **43 active non-admin URL routes (48 HTTP route/method operations)** across 8 API groups.
 
 Related docs: [README](../README.md) | [System Architecture](architecture.md) | [Deployment Checklist](deployment_checklist.md)
 
@@ -16,10 +16,10 @@ Related docs: [README](../README.md) | [System Architecture](architecture.md) | 
   ```
 - **Session Auth:** `SessionAuthentication` is enabled alongside `TokenAuthentication`.
 - **Role Permissions:**
-  - `AllowAny`: `GET /api/health/`, `POST /api/auth/login/`.
+  - `AllowAny`: `GET /api/health/`, `GET /api/health/ready/`, `POST /api/auth/login/`.
   - `IsAuthenticated` (any active authenticated user): `POST /api/auth/logout/`, `GET /api/auth/me/`.
   - `IsAdminRole` (active user with `role == "ADMIN"`): `/api/users/*`, `POST /api/imports/batches/<id>/mark-failed/`, `POST /api/reconciliation/runs/<id>/mark-failed/`.
-  - `IsAdminOrFinanceRole` (active user with `role IN ("ADMIN", "FINANCE")`): `/api/imports/*` (except recovery), `/api/payments/*`, `/api/reconciliation/*` (except recovery), `/api/exceptions/*`, `/api/reports/*`.
+  - `IsAdminOrFinanceRole` (active user with `role IN ("ADMIN", "FINANCE")`): `/api/imports/*` (except `mark-failed`), `/api/payments/*`, `/api/reconciliation/*` (except `mark-failed`), `/api/exceptions/*`, `/api/reports/*`.
 
 ### Throttling, Pagination & Renderers
 
@@ -49,10 +49,10 @@ All parameterized `GET` endpoints enforce an explicit allowlist of query paramet
 
 ---
 
-## 1. Health Endpoint (`1` route)
+## 1. Health & Readiness Endpoints (`2` routes)
 
 ### `GET /api/health/`
-- **Auth / Throttle:** `AllowAny`, unthrottled (`throttle_classes = []`).
+- **Auth / Throttle:** `AllowAny`, unthrottled (does not query the database).
 - **Response (`200 OK`):**
   ```json
   {
@@ -61,6 +61,12 @@ All parameterized `GET` endpoints enforce an explicit allowlist of query paramet
     "version": "v1"
   }
   ```
+
+### `GET /api/health/ready/`
+- **Auth / Throttle:** `AllowAny`, unthrottled. Executes a read-only `SELECT 1` database check without exposing internal credentials or hostnames.
+- **Responses:**
+  - `200 OK`: `{"status": "ok", "database": "ok"}`
+  - `503 Service Unavailable`: `{"status": "error", "database": "unavailable"}`
 
 ---
 
@@ -102,25 +108,37 @@ All routes under `/api/users/` require **`IsAdminRole`**.
 
 ---
 
-## 4. Import Batch & Settlement CSV Endpoints (`5` routes)
+## 4. Asynchronous CSV Import, Job, Queue & Recovery Endpoints (`11` routes)
 
 | Method & Path | Auth | Query Allowlist / Payload | Behavior & Status Codes |
 |---|---|---|---|
-| `GET /api/imports/batches/` | `IsAdminOrFinanceRole` | `page`, `source_type` (`BUSINESS`\|`GATEWAY`\|`BANK`), `import_status` (`PROCESSING`\|`COMPLETED`\|`FAILED`) | Paginated `ImportBatch` list (`200 OK`) |
+| `GET /api/imports/batches/` | `IsAdminOrFinanceRole` | `page`, `source_type` (`BUSINESS`\|`GATEWAY`\|`BANK`), `import_status` (`QUEUED`\|`PROCESSING`\|`COMPLETED`\|`FAILED`) | Paginated `ImportBatch` list (`200 OK`) |
 | `GET /api/imports/batches/<id>/` | `IsAdminOrFinanceRole` | — | `ImportBatch` detail (`200 OK`, `404` if missing) |
 | `GET /api/imports/batches/<id>/results/` | `IsAdminOrFinanceRole` | — | Structured batch summary + bounded `error_summary` (up to `20` details) (`200 OK`) |
-| `POST /api/imports/bank-settlements/` | `IsAdminOrFinanceRole` | Multipart form field `file` (`.csv`, max `10 MB`, UTF-8/UTF-8-BOM) | Creates `ImportBatch(source_type="BANK")`, parses `BANK_CSV_HEADERS`, persists `BankSettlement` & `BankSettlementItem`. `201 Created` if `successful_records >= 1` (including partial imports); `400 Bad Request` if `0` valid records or invalid CSV; `409 Conflict` for duplicate active/completed upload checksum |
-| `POST /api/imports/batches/<id>/mark-failed/` | `IsAdminRole` | JSON optional `{"reason": "..."}` (max `500` chars) | Admin stale recovery: transitions `PROCESSING` batch (age >= `STALE_IMPORT_AGE_MINUTES`, `0` linked financial records) to `FAILED` under `FOR UPDATE` lock (`200 OK`, `400` if not stale yet, `409` if non-`PROCESSING`/has linked records/locked) |
+| `GET /api/imports/batches/<id>/status/` | `IsAdminOrFinanceRole` | — | Caller-scoped (`uploaded_by=request.user`) asynchronous `ImportJob` status & progress for batch `<id>` (`200 OK`, `404` if missing/not owned) |
+| `POST /api/imports/batches/<id>/mark-failed/` | `IsAdminRole` | JSON optional `{"reason": "..."}` (max `500` chars) | Admin stale recovery: transitions stale `PROCESSING` (or stale async `QUEUED`) batch (`age >= STALE_IMPORT_AGE_MINUTES`, no active worker lease, `0` linked financial records) to `FAILED` and fences any associated `ImportJob` (`200 OK`, `400` if not stale, `409` if active lease/linked records/locked) |
+| `GET /api/imports/jobs/` | `IsAdminOrFinanceRole` | `page`, `status` (`QUEUED`\|`PROCESSING`\|`COMPLETED`\|`FAILED`), `source_type` (`BUSINESS`\|`GATEWAY`\|`BANK`) | Paginated caller-scoped `ImportJob` list (`200 OK`) |
+| `GET /api/imports/jobs/<id>/` | `IsAdminOrFinanceRole` | — | Caller-scoped `ImportJob` detail (`200 OK`, `404` if missing/not owned) |
+| `GET /api/imports/worker-health/` | `IsAdminOrFinanceRole` | — (strict empty allowlist) | Operational queue & worker-liveness telemetry (`status`, `worker_liveness` in `active`\|`idle`\|`stalled`, `queued_jobs`, `claimable_queued_jobs`, `processing_jobs`, `active_leased_jobs`, `recent_heartbeat_jobs`, `active_db_backends`, `failed_jobs`, `completed_jobs`, `expired_leases`, `oldest_queued_job_age_seconds`, `oldest_claimable_job_age_seconds`, `staged_files_count`, `staged_storage_bytes`, `expired_staged_files`, `lease_seconds`) without exposing tokens, worker IDs, filenames, or payloads (`200 OK`) |
+| `POST /api/imports/business-transactions/` | `IsAdminOrFinanceRole` | Multipart form field `file` (`.csv`, max `10 MB`, UTF-8/UTF-8-BOM) | Validates CSV headers and non-empty data row, stages payload, and enqueues async `ImportBatch` + `ImportJob` (`202 Accepted` with `Location` header, `batch_id`, `job_id`, `status_url`, `batch_status_url`). Duplicate active/completed file hash -> `409 Conflict` (`IMPORT_DUPLICATE_REJECTED`). Per-user active quota exceeded -> `429` (`Retry-After`). Global active jobs or staged storage quota exceeded -> `503` (`Retry-After`). |
+| `POST /api/imports/gateway-transactions/` | `IsAdminOrFinanceRole` | Multipart form field `file` (`.csv`, max `10 MB`, UTF-8/UTF-8-BOM) | Asynchronous Gateway transaction CSV ingestion (`202 Accepted`, same admission quota & duplicate rules) |
+| `POST /api/imports/bank-settlements/` | `IsAdminOrFinanceRole` | Multipart form field `file` (`.csv`, max `10 MB`, UTF-8/UTF-8-BOM) | Asynchronous Bank settlement CSV ingestion (`202 Accepted`, same admission quota & duplicate rules); background worker persists `BankSettlement` & `BankSettlementItem` records atomically per settlement group and marks batch `COMPLETED` (with partial row error summary up to `20`) or `FAILED` if `0` rows succeed. |
 
-### Required Bank Settlement CSV Header (`BANK_CSV_HEADERS`)
+### Worker-Health Monitoring Limitations (`GET /api/imports/worker-health/`)
 
-All 10 columns are validated:
-`settlement_reference`, `settlement_date`, `currency`, `gross_amount`, `fee_amount`, `refund_amount`, `adjustment_amount`, `net_amount`, `gateway_transaction_id`, `item_amount`.
+- `worker_liveness == "idle"` indicates that the queue is inactive (no jobs are currently `PROCESSING` or stalled). It does **not** prove that a `run_import_worker` daemon process is running.
+- `worker_liveness == "active"` indicates that non-expired worker leases exist (`lease_expires_at > now`). It does **not** guarantee that the worker process is currently alive; a crashed worker may remain indistinguishable from an active worker until its lease expires (`lease_seconds`), even when `active_db_backends` is checked as supplemental telemetry.
+- Confirming that an idle worker daemon is actually running requires external process-supervisor monitoring (`systemd`, container orchestrator health/restart checks, or managed worker status).
 
-- `settlement_date`: `YYYY-MM-DD` date.
-- `currency`: case-sensitive `"INR"` or `"USD"`.
-- Formula invariant: `net_amount = gross_amount - fee_amount - refund_amount + adjustment_amount`.
-- Each `gateway_transaction_id` must resolve to an existing `GatewayTransaction` without violating `(settlement, gateway_transaction)` uniqueness.
+### Required CSV Headers
+
+- **Business CSV (`BUSINESS`):** `business_transaction_id`, `order_id`, `amount`, `currency`, `payment_status`, `transaction_date`.
+- **Gateway CSV (`GATEWAY`):** `gateway_transaction_id`, `order_id`, `amount`, `currency`, `payment_status`, `transaction_date`.
+- **Bank Settlement CSV (`BANK`):** `settlement_reference`, `settlement_date`, `currency`, `gross_amount`, `fee_amount`, `refund_amount`, `adjustment_amount`, `net_amount`, `gateway_transaction_id`, `item_amount`.
+  - `settlement_date`: `YYYY-MM-DD` date.
+  - `currency`: case-sensitive `"INR"` or `"USD"`.
+  - Formula invariant: `net_amount = gross_amount - fee_amount - refund_amount + adjustment_amount`.
+  - Each `gateway_transaction_id` must resolve to an existing `GatewayTransaction` without violating `(settlement, gateway_transaction)` uniqueness.
 
 ---
 
@@ -243,9 +261,9 @@ All `/api/reports/*` routes require **`IsAdminOrFinanceRole`**, enforce strict q
   - `by_mismatch_reason`: list of `{"reason": "...", "count": <int>}` sorted descending by count.
 
 ### `GET /api/reports/import-summary/`
-- **Query Allowlist:** `source_type`, `import_status`, `import_batch`, `date_from`, `date_to`.
+- **Query Allowlist:** `source_type`, `import_status` (`QUEUED`\|`PROCESSING`\|`COMPLETED`\|`FAILED`), `import_batch`, `date_from`, `date_to`.
 - **Response Keys:**
   - `filters`: `{source_type, import_status, import_batch, date_from, date_to}`
-  - `batches`: `{total_batches, completed_batches, processing_batches, failed_batches, partial_batches, total_records, imported_records, rejected_records}`
-  - `by_source_type`: keyed by `BUSINESS`, `GATEWAY`, `BANK` with identical batch/row count structure
+  - `batches`: `{total_batches, queued_batches, completed_batches, processing_batches, failed_batches, partial_batches, total_records, imported_records, rejected_records}`
+  - `by_source_type`: keyed by `BUSINESS`, `GATEWAY`, `BANK` with identical batch/row count structure (`total_batches == queued_batches + processing_batches + completed_batches + failed_batches`)
   - `duplicate_rejection_events`: `{filter_applied_note, duplicate_upload_rejections, duplicate_business_transaction_rejections, duplicate_gateway_transaction_rejections}` — duplicate event counts are set to `null` with `filter_applied_note` whenever `import_batch` or `import_status` filters are supplied (because rejected duplicates do not belong to a batch ID/status).

@@ -14,11 +14,17 @@ Address these before provisioning production runtime processes:
    - Root `.python-version` pins `3.11.9` (`PYTHON_VERSION=3.11.9`).
    - `requirements.txt` pins `Django==5.2.19`, `djangorestframework==3.18.3`, `gunicorn==27.0.1`, `psycopg[binary]==3.3.9`, `python-dotenv==1.2.4`, `whitenoise==6.12.0`, and `coverage==7.17.5`.
    - Production runs via Gunicorn (`config.wsgi:application`) with `WhiteNoiseMiddleware` and `whitenoise.storage.CompressedManifestStaticFilesStorage` serving `STATIC_ROOT` (`staticfiles/`) when `DEBUG=False` (never use Django `runserver` in production).
-2. **Single-Worker / Single-Instance Process Requirement (`LocMemCache`):**
+2. **Single-Worker Web Process Requirement (`LocMemCache`):**
    - `config/settings.py` configures DRF rate limiting against `django.core.cache.backends.locmem.LocMemCache` (`LOCATION="payment-reconciliation-throttle-cache"`, `MAX_ENTRIES=10000`).
-   - Because `LocMemCache` is process-local memory, multi-worker or multi-instance deployments isolate throttle counters per process. Run **1 Render instance** with **1 Gunicorn worker process and 4 threads** (`--workers 1 --threads 4`) until `CACHES["default"]` is upgraded to a shared backend such as Redis. Horizontal scaling requires a shared cache backend.
-3. **Timeout & Background Architecture Note:**
-   - The Render start command sets `--timeout 120` as a deployment safeguard so valid 10 MB CSV imports and synchronous reconciliation triggers do not hit Gunicorn's default `30s` kill timeout. Longer-term high-volume imports or reconciliation runs should eventually move to an asynchronous background-job architecture.
+   - Because `LocMemCache` is process-local memory, multi-worker or multi-instance web deployments isolate throttle counters per process (weakening `login=10/minute` brute-force protection). Run **1 web instance** with **1 Gunicorn worker process and 4 threads** (`--workers 1 --threads 4`) until `CACHES["default"]` is replaced by a shared cache backend such as Redis. Horizontal web scaling requires a shared cache backend.
+3. **Required Independent Background Import Worker (`run_import_worker`):**
+   - All three CSV import endpoints (`POST /api/imports/business-transactions/`, `POST /api/imports/gateway-transactions/`, and `POST /api/imports/bank-settlements/`) are **asynchronous** (`202 Accepted`): they enqueue `ImportJob` and `ImportStagedFile` records in PostgreSQL.
+   - Production requires **both** processes defined in the root [Procfile](../Procfile) running independently against the same PostgreSQL 18 database:
+     - `web`: `gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8000} --workers 1 --threads 4 --timeout 120`
+     - `worker`: `python manage.py run_import_worker --concurrency 1 --poll-interval 1.0`
+   - **Supervision & Shutdown:** Run the worker under a process supervisor (`systemd`, container orchestrator restart policy, or managed worker service) configured to send `SIGTERM`/`SIGINT` for graceful shutdown (allow at least `90`–`120`s stop grace period so active transactions finish or roll back cleanly) and restart automatically on unexpected exit.
+   - **PostgreSQL Locale Constraint for Worker:** `run_import_worker` verifies `lc_messages` at startup (`C`, `C.UTF-8`, `POSIX`, `en_*`, or `English*`) so `SQLSTATE 57014` timeouts are classified unambiguously; localized non-English `lc_messages` fail closed on startup.
+   - **Reconciliation Synchronous Scope Note:** `POST /api/reconciliation/runs/` still executes synchronously in the Gunicorn web process (`--timeout 120`); very large reconciliation scopes remain bounded by web/proxy HTTP timeouts until moved asynchronous in a future phase.
 4. **External Infrastructure Boundary:**
    - Render service provisioning, managed PostgreSQL 18 hosting, TLS certificate issuance, DNS routing, and edge proxy configuration are external operational responsibilities outside this repository. Implementing production settings does not by itself verify live production readiness without end-to-end staging validation.
 
@@ -39,11 +45,19 @@ Address these before provisioning production runtime processes:
   *(Available only on paid Render plans that support Pre-Deploy Commands; never place `migrate` inside the Build Command or Start Command.)*
 - **Render Free Plan (Temporary Staging Only) — Manual Migration Procedure:**
   - Free web services do **not** support `Pre-Deploy Command`. Do **not** configure a Pre-Deploy Command on Free plans or add `migrate` to Build or Start commands; execute the **Safe Manual Migration Procedure (Render Free Staging Only)** below before routing staging traffic.
-- **Start Command:**
-  ```bash
-  gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+- **Start Commands (Deployment-Neutral `Procfile`):**
+  ```procfile
+  web: gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8000} --workers 1 --threads 4 --timeout 120
+  worker: python manage.py run_import_worker --concurrency 1 --poll-interval 1.0
   ```
-- **Health Check Path:** `/api/health/` (unauthenticated `GET` returning HTTP `200` JSON `{"status": "ok", "service": "payment_reconciliation", "version": "v1"}` with zero database queries; exempted from HTTPS redirects via `SECURE_REDIRECT_EXEMPT = [r"^api/health/$"]` when `SECURE_SSL_REDIRECT=True`).
+- **Health, Readiness & Queue Monitoring Endpoints:**
+  - `GET /api/health/`: Unauthenticated liveness probe (`200 OK`, zero database queries; exempted from HTTPS redirects via `SECURE_REDIRECT_EXEMPT = [r"^api/health/$"]`).
+  - `GET /api/health/ready/`: Unauthenticated PostgreSQL connectivity probe (`SELECT 1` -> `200 OK` or `503 Service Unavailable`).
+  - `GET /api/imports/worker-health/`: Authenticated (`ADMIN` / `FINANCE`) operational telemetry exposing `worker_liveness` (`active`\|`idle`\|`stalled`), `queued_jobs`, `claimable_queued_jobs`, `processing_jobs`, `failed_jobs`, `expired_leases`, `oldest_queued_job_age_seconds`, `oldest_claimable_job_age_seconds`, and `staged_storage_bytes` (without exposing tokens, worker IDs, filenames, or payloads). Alert operators whenever `status == "degraded"` (`worker_liveness == "stalled"`).
+    - **Monitoring Limitations:**
+      - `worker_liveness == "idle"` indicates that the queue is inactive; it does **not** prove that the worker daemon is running.
+      - `worker_liveness == "active"` indicates that non-expired worker leases exist; it does **not** guarantee that the worker process is currently alive (a crashed worker may remain indistinguishable from an active worker until its lease expires).
+      - Confirming that an idle worker daemon is actually running requires external process-supervisor monitoring.
 
 ### Environment Variables Checklist (`.env.example` Template)
 
@@ -71,6 +85,19 @@ Configure production environment variables securely in Render / your host secret
 | `DJANGO_SECURE_HSTS_SECONDS` | Stage 1: `0` -> Stage 2: e.g. `31536000` | Defaults to `0`; see Section 4 staged HSTS rollout |
 | `DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS` | `False` (default) | Enable (`True`) only when HSTS > 0 and **every** affected subdomain supports HTTPS |
 | `DJANGO_SECURE_HSTS_PRELOAD` | `False` (default) | Enable (`True`) only when HSTS > 0 and the organization intentionally meets preload requirements |
+| `IMPORT_GLOBAL_ACTIVE_LIMIT` | `25` (default) | Global active `QUEUED`/`PROCESSING` CSV jobs cap (`503` when full) |
+| `IMPORT_USER_ACTIVE_LIMIT` | `5` (default) | Per-user active `QUEUED`/`PROCESSING` CSV jobs cap (`429` when full) |
+| `IMPORT_MAX_STAGED_STORAGE_BYTES` | `262144000` (250 MiB default) | Max aggregate staged CSV `BYTEA` bytes in PostgreSQL (`503` when full) |
+| `IMPORT_QUEUE_ADMISSION_RETRY_AFTER_SECONDS` | `30` (default) | `Retry-After` header seconds on `429`/`503` queue admission rejections |
+| `IMPORT_STAGED_FILE_RETENTION_HOURS` | `24` (default) | Staged payload TTL before cleanup sweep eligibility |
+| `IMPORT_JOB_MAX_ATTEMPTS` | `3` (default) | Immutable initial attempt ceiling assigned to new `ImportJob`s |
+| `IMPORT_JOB_LEASE_SECONDS` | `90` (default) | Worker lease duration and idle-in-transaction timeout |
+| `IMPORT_JOB_HEARTBEAT_INTERVAL_SECONDS` | `15` (default) | Secondary worker lease-renewal interval |
+| `IMPORT_PRIMARY_KEEPALIVE_INTERVAL_SECONDS` | `30` (default) | Primary worker `SELECT 1` keepalive ping interval |
+| `IMPORT_STATEMENT_TIMEOUT_MS` | `60000` (default) | Per-statement SQL timeout (`ms`) during worker ingestion |
+| `IMPORT_RETRY_BASE_DELAY_SECONDS` | `5` (default) | Initial exponential backoff base delay for retryable errors |
+| `IMPORT_RETRY_MAX_DELAY_SECONDS` | `300` (default) | Maximum exponential backoff delay cap |
+| `IMPORT_RETRY_DEFER_SECONDS` | `5` (default) | Deferral delay for `55P03` lock-contention retries |
 
 ### Render Free Plan Staging Limitations (Temporary Staging Only)
 
@@ -123,7 +150,7 @@ Execute migrations from a **controlled operator environment configured specifica
     ```
     Then confirm zero unapplied migrations remain using `python manage.py migrate --check`.
   - **Render Free plan (Temporary Staging Only — Pre-Deploy Command unavailable):** Do **not** attempt to configure a `Pre-Deploy Command`. Follow the **Safe Manual Migration Procedure (Render Free Staging Only)** in Section 2 (`USE_LOCAL_DATABASE=False`, verified staging target and direct/session-affine endpoint, `python manage.py migrate --noinput`, then `python manage.py migrate --check`).
-- [ ] Verify all **9 domain tables** exist (`users`, `audit_logs`, `import_batches`, `business_transactions`, `gateway_transactions`, `bank_settlements`, `bank_settlement_items`, `reconciliation_runs`, `reconciliation_results`) alongside Django/authtoken tables.
+- [ ] Verify all **11 domain tables** exist (`users`, `audit_logs`, `import_batches`, `import_jobs`, `import_staged_files`, `business_transactions`, `gateway_transactions`, `bank_settlements`, `bank_settlement_items`, `reconciliation_runs`, `reconciliation_results`) alongside Django/authtoken tables.
 - [ ] Create initial superuser/admin account (`python manage.py createsuperuser` or verified admin provisioning) and ensure non-admin operators receive `FINANCE` accounts via `POST /api/users/`.
 - [ ] Configure automated PostgreSQL backups (`pg_dump` / WAL archiving) and test a full restore in a staging environment before go-live.
 
@@ -172,9 +199,9 @@ DJANGO_SECURE_HSTS_PRELOAD=False
 - [ ] **Reverse Proxy (Nginx / Caddy / ALB):**
   - Terminate TLS at the proxy and strip untrusted incoming `X-Forwarded-Proto` / `X-Forwarded-For` headers before setting trusted proxy values.
   - **Application Request Size Enforcement vs. Proxy Body Caps:**
-    - At the application layer, DRF `BoundedJSONParser` and `DecimalSafeJSONParser` enforce `MAX_JSON_BODY_SIZE_BYTES = 1 MB` (`1,048,576` bytes) via bounded chunked stream reads across JSON API endpoints (returning HTTP `400` even on chunked/Token-authenticated requests), while `POST /api/imports/bank-settlements/` (`MultiPartParser`/`FormParser`) enforces the exact `MAX_CSV_UPLOAD_SIZE_BYTES = 10 MB` (`10,485,760` bytes) CSV file limit inside `validate_csv_upload`.
+    - At the application layer, DRF `BoundedJSONParser` and `DecimalSafeJSONParser` enforce `MAX_JSON_BODY_SIZE_BYTES = 1 MB` (`1,048,576` bytes) via bounded chunked stream reads across JSON API endpoints (returning HTTP `400` even on chunked/Token-authenticated requests), while all three CSV upload endpoints (`POST /api/imports/business-transactions/`, `POST /api/imports/gateway-transactions/`, `POST /api/imports/bank-settlements/`) enforce the exact `MAX_CSV_UPLOAD_SIZE_BYTES = 10 MB` (`10,485,760` bytes) CSV file limit via streaming validation (`validate_csv_upload_stream`).
     - **Multipart Overhead Consideration:** `multipart/form-data` request bodies include boundary delimiters, `Content-Disposition` headers, and form-data framing overhead in addition to the raw CSV file bytes (so a 10 MB CSV upload produces an HTTP request body slightly larger than 10 MB).
-    - **External Reverse-Proxy Configuration (Not Auto-Enforced by Django):** Configure the reverse proxy with a **`1 MB`** body limit on JSON `/api/*` routes, and configure sufficient body-size overhead **above `10 MB`** (for example, `11 MB`–`12 MB`) scoped specifically to `/api/imports/bank-settlements/` so valid 10 MB CSV uploads reach Django without truncation while much larger requests are dropped at the edge. Edge proxy caps complement—and do **not** replace—application-level JSON and CSV validation.
+    - **External Reverse-Proxy Configuration (Not Auto-Enforced by Django):** Configure the reverse proxy with a **`1 MB`** body limit on JSON `/api/*` routes, and configure sufficient body-size overhead **above `10 MB`** (for example, `11 MB`–`12 MB`) scoped specifically to `/api/imports/business-transactions/`, `/api/imports/gateway-transactions/`, and `/api/imports/bank-settlements/` so valid 10 MB CSV uploads reach Django without truncation while much larger requests are dropped at the edge. Edge proxy caps complement—and do **not** replace—application-level JSON and CSV validation.
   - **Django Admin (`/admin/`) Network Hardening (External to Django):**
     - Within Django, `CustomUserAdmin` restricts `/admin/` user management strictly to active superusers (`is_superuser=True, is_staff=True`) and logs changes to `AuditLog`, while financial and audit `ModelAdmin` classes remain read-only.
     - **External Network Controls Required:** Because Django does not enforce network ACLs or login throttling on `/admin/login/` (`DRF_THROTTLE_RATE_LOGIN` applies only to `/api/auth/login/`), restrict `/admin/` behind VPN / explicit IP allowlisting and apply reverse-proxy rate limiting on `/admin/login/` (or disable `/admin/` at proxy level if operational admin UI is unused).
@@ -230,6 +257,7 @@ Execute in order during release verification:
 - [ ] `python manage.py collectstatic --noinput` succeeds cleanly with `DJANGO_DEBUG=False` and produces `staticfiles/staticfiles.json` and `staticfiles/admin/css/base.css`.
 - [ ] `python manage.py test` passes against PostgreSQL 18 test database.
 - [ ] `DJANGO_ALLOWED_HOSTS` and `DJANGO_CSRF_TRUSTED_ORIGINS` (`https://<service>.onrender.com` and any custom domain) are configured without wildcard `*`.
-- [ ] Single-worker multi-threaded Gunicorn (`gunicorn config.wsgi:application --workers 1 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT`) responds HTTP `200` on `GET /api/health/` (`{"status": "ok", "service": "payment_reconciliation", "version": "v1"}`), redirects non-health HTTP requests to HTTPS, and serves `/admin/` static assets cleanly.
+- [ ] Single-worker multi-threaded Gunicorn (`gunicorn config.wsgi:application --workers 1 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT`) responds HTTP `200` on `GET /api/health/` (`{"status": "ok", "service": "payment_reconciliation", "version": "v1"}`) and `GET /api/health/ready/` (`{"status": "ok", "database": "ok"}`), redirects non-health HTTP requests to HTTPS, and serves `/admin/` static assets cleanly.
+- [ ] Background import worker (`python manage.py run_import_worker --concurrency 1 --poll-interval 1.0`) is running under supervisor restart control, passes `lc_messages` startup verification, and `GET /api/imports/worker-health/` returns `200 OK` with `status == "ok"`.
 - [ ] Unauthenticated request to `/api/reports/financial-summary/` returns `401 Unauthorized` JSON without Browsable API HTML.
 - [ ] Stage 1 (`DJANGO_SECURE_HSTS_SECONDS=0`) -> Stage 2 (HSTS enabled) transition verified after live HTTPS and proxy verification.

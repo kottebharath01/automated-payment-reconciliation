@@ -163,6 +163,7 @@ class ImportBatchMetricsSerializer(serializers.Serializer):
     """Read-only ImportBatch aggregate metrics block."""
 
     total_batches = serializers.IntegerField(read_only=True)
+    queued_batches = serializers.IntegerField(read_only=True)
     completed_batches = serializers.IntegerField(read_only=True)
     processing_batches = serializers.IntegerField(read_only=True)
     failed_batches = serializers.IntegerField(read_only=True)

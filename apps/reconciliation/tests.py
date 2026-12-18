@@ -20,7 +20,7 @@ from django.utils import timezone as dj_timezone
 from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError as DRFValidationError
-from rest_framework.test import APIClient, APITestCase, APITransactionTestCase
+from rest_framework.test import APIClient, APITransactionTestCase
 
 from apps.imports.models import ImportBatch
 from apps.imports.validators import (
